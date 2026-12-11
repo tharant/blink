@@ -468,27 +468,72 @@ simulator cannot background-keep-alive):
 | master switch off | automation never touches tracking (E6) |
 | `geo lock 10m` then sessions end | lock behavior unchanged/protected (E4) |
 
-### 10. Cloud-Mac build/verify runbook (hostmyapple next week)
+### 10. Build/verify runbook (fork CI first; rented Mac for device work)
 
-Prepared entirely on this machine; Mac work is compile-fix + tests only.
+Prepared entirely on this machine. Two validation lanes, cheapest first.
 
-1. Push branch: from this machine
-   `git push <jacob's remote> feat/geo-auto-track` (fork or same repo).
-2. On the rented Mac (hostmyapple):
-   - `git clone` / `git fetch` + checkout `feat/geo-auto-track`.
-   - `git submodule update --init --recursive`
-     (MBProgressHUD, ios_system@branch `blink`+wasm3 — verified present here).
-   - `open Blink.xcodeproj`; `xcodebuild -list` to enumerate schemes
-     (expect `Blink` + a tests target — confirm, do not assume).
-   - First build: fix ordinary Swift/ObjC drift only; **do not** accept
-     pbxproj churn (no file adds are expected).
-   - Run unit tests on simulator; run the manual matrix on a real
-     device (free Apple ID provisioning is sufficient — no special
-     entitlements are added; background-location needs device, not sim).
-3. Capture failures verbatim back here (or into the repo as
-   `docs/superpowers/specs/geo-auto-track-mac-notes.md`) rather than
+**Lane 1 — free compile gate via Jacob's fork's GitHub Actions (no Mac):**
+Upstream CI (`.github/workflows/build.yml`, `on: [push]`, macOS runner)
+does exactly: checkout with submodules → `./get_frameworks.sh` (= `cd
+xcfs && swift package resolve`) → `./get_resources.sh` (vim runtime)
+→ `cp template_setup.xcconfig developer_setup.xcconfig` →
+`xcodebuild -project Blink.xcodeproj -scheme BlinkTests -sdk
+iphonesimulator -destination 'platform=iOS Simulator,name=iPad Air (5th
+generation)' test`. Fork the repo publicly, push
+`feat/geo-auto-track`, enable Actions on the fork (public repos get
+free macOS minutes). Caveats:
+- the workflow pins `Xcode_15.0.app` via `xcode-select`; if the pin
+  fails on the runner, tweak it on the fork branch only — never PR a
+  CI change alongside a feature;
+- tests must be co-located inside an **existing** `BlinkTests/` file
+  (zero-pbxproj rule) so the lane also exercises them;
+- `on: [push]` does NOT fire for fork PRs at upstream — upstream CI
+  runs only on their own branches. The fork's Actions is our gate.
+- Verify the BlinkTests scheme compiles the app target transitively
+  (host app setting); if not, the lane still compiles everything it
+  links — note findings for lane 2.
+
+**Lane 2 — rented Mac (hostmyapple, next week) for device work** (the
+only way to validate background-location keep-alive and real
+ssh/mosh): follow upstream README "Build" exactly, which the CI
+mirrors:
+
+1. Push branch to Jacob's fork; on the Mac:
+   `git clone --recursive <fork> && cd blink && git checkout
+   feat/geo-auto-track`, then `./get_frameworks.sh && \
+   ./get_resources.sh` and
+   `rm -rf Blink.xcodeproj/project.xcworkspace/xcshareddata/`.
+2. `cp template_setup.xcconfig developer_setup.xcconfig` and set the
+   Apple developer id (README Build steps 0-5; disable iCloud / Push
+   Notifications / Keychain Sharing capabilities if no paid account —
+   feature adds no capabilities, so this stays optional).
+3. Simulator: run the BlinkTests scheme as in lane 1.
+4. Device: build & run; execute the manual matrix (§9) —
+   backgrounding, mosh suspend/resume, cold restore, tunnels
+   (background-location needs a device, not a simulator).
+5. Capture failures verbatim into
+   `docs/superpowers/specs/geo-auto-track-mac-notes.md` rather than
    debugging ad hoc — fixes stay small because every change lands in
    existing, named files.
+
+**Upstream PR conventions (derived — no CONTRIBUTING.md or PR template
+exists; `.github/` holds only an issue template + this CI):**
+- Default branch is `raw`; PRs target it (feature branches merged to
+  `raw`, e.g. `Merge branch 'blink-machine' into raw`).
+- Commit subjects: short, imperative, plain — **no `feat:`/`fix:`
+  type prefixes** in their history ("Reset terminal modes on exit",
+  "iPhone Duo support"). Our upstream-bound commits follow that.
+- Release/versioning and changelog commits are maintainer-driven
+  (`v18.7.2 build 2065`, README changelog link) — a feature PR does
+  not touch `CHANGELOG*` or version files.
+- New code inherits the existing GPL-3.0 headers (no new files → no
+  header concerns; `files_header.sh` exists only for their own file
+  creation flow).
+- PR hygiene: code-only diff (our design docs stay on the local
+  feature branch and are stripped from the PR prep branch), small
+  atomic commits that each build, feature branch name does not matter
+  (suggest branch `geo-auto-track`-style naming if renaming for the
+  PR: `auto-geo-track`).
 
 ### 11. Later work (explicitly out of scope now)
 
@@ -506,8 +551,9 @@ Prepared entirely on this machine; Mac work is compile-fix + tests only.
   (existing `Blink-bridge.h` import pattern).
 - BKHosts save-path plumbing details (`initWithAlias` etc.).
 - Any incidental compile errors — ordinary drift, fix in place.
-- Changelog entry per repo convention (`CHANGELOG.old.md` holds the old
-  history; find the current convention on branch).
+- No changelog/version edits (§10 conventions: maintainers drive both;
+  `CHANGELOG.old.md` is frozen history and no `CHANGELOG.md` exists on
+  `raw`).
 
 ## Open items for Jacob
 
