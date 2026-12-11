@@ -40,6 +40,14 @@
 
 #import "BKUserConfigurationManager.h"
 #import "BlinkPaths.h"
+#import "GeoManager.h"
+
+// Design geo auto-track §5: the code-side long-lived non-host command list
+// (exact; nslookup excluded). Master switch alone governs them — they have no
+// BKHosts entity. ssh/mosh are not here: they carry their own hooks
+// (BlinkSSH in ssh.swift, BlinkMosh in mosh.swift).
+static NSArray<NSString *> *const _geoAutoLongLivedCommands =
+  @[@"telnet", @"rlogin", @"nc", @"udptunnel"];
 
 #include <ios_system/ios_system.h>
 
@@ -191,6 +199,16 @@
       return NO;
     }
   } else if (![cmd isEqualToString:@""]) {
+    // Geo auto track (design geo auto-track §5 C1/C2): acquire around a
+    // long-lived non-host command if the master switch wants it.
+    BOOL geoCmdAcquired = NO;
+    if ([_geoAutoLongLivedCommands containsObject:[cmd lowercaseString]]) {
+      if ([GeoManager geoAutoPolicyForLongLivedCommand]) {
+        geoCmdAcquired = YES;
+        [[GeoManager shared] geoAutoAcquire];
+      }
+    }
+
     // Manually set raw mode for some commands, as we cannot receive control any other way.
     [_device closeReadline];
     if ([cmd isEqualToString:@"less"] || [cmd isEqualToString:@"vim"]) {
@@ -213,6 +231,10 @@
     _currentCmd = nil;
     ios_waitpid(_pid);
     ios_releaseThreadId(_pid);
+    if (geoCmdAcquired) {
+      geoCmdAcquired = NO;
+      [[GeoManager shared] geoAutoRelease];
+    }
     self.device.autoCR = FALSE;
 
     fclose(tty);
