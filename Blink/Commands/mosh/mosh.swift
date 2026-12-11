@@ -83,6 +83,11 @@ enum MoshError: Error, LocalizedError {
   private let escapeKey: String
   private var logger: MoshLogger! = nil
   var isRunloopRunning = false
+  // Geo auto track: host alias for the per-host policy. Only the fresh-connect
+  // path sets it; resume re-entry leaves it nil (spec E2: cold restore follows
+  // the global default).
+  var geoHostAlias: String? = nil
+  private var _geoAcquired = false
 
   let stateCallback: mosh_state_callback = { (context, buffer, size) in
     guard let buffer = buffer, let context = context else {
@@ -129,6 +134,9 @@ enum MoshError: Error, LocalizedError {
       }
       self.isVerbose = command.verbose
       self.logger = MoshLogger(output: self.stderr, logLevel: command.verbose ? .info : .error)
+      // Geo auto track: carry the parsed host alias for the per-host policy.
+      // The resume re-entry branch (moshMain from encoded state) keeps it nil.
+      self.geoHostAlias = command.hostAlias
 
       let moshParams: MoshParams
       do {
@@ -245,6 +253,14 @@ enum MoshError: Error, LocalizedError {
 
   private func moshMain(_ moshParams: MoshParams) -> Int32 {
     //print("moshMain active")
+
+    // Geo auto track (M1): the mosh session goes live here, on both the fresh
+    // and the resume re-entry paths. A nil alias (resume) reads as the global
+    // default per policy (spec E2).
+    if GeoManager.geoAutoPolicy(forHostAlias: self.geoHostAlias) {
+      self._geoAcquired = true
+      GeoManager.shared().geoAutoAcquire()
+    }
     
     let originalRawMode = device.rawMode
     self.device.rawMode = true
@@ -278,6 +294,14 @@ enum MoshError: Error, LocalizedError {
       encodedState.count,
       moshParams.predictOverwrite
     )
+
+    // Geo auto track (M2): the mosh run ended (natural end or kill). Release
+    // once per acquired run; if suspend already released via the state capture,
+    // the token is cleared and this is a no-op.
+    if _geoAcquired {
+      _geoAcquired = false
+      GeoManager.shared().geoAutoRelease()
+    }
 
     return 0
   }
@@ -523,6 +547,12 @@ enum MoshError: Error, LocalizedError {
       if result != .success {
         // If we failed to capture state, resume now
         self.device.resumeViewOutput()
+      } else if _geoAcquired {
+        // Geo auto track (M3): the state capture parked this session resumable,
+        // so it is not live while suspended (E1). Release once per acquired
+        // run; the post-mosh_main release is a no-op with the token cleared.
+        _geoAcquired = false
+        GeoManager.shared().geoAutoRelease()
       }
     }
   }
