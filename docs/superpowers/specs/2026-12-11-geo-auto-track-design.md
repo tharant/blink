@@ -2,7 +2,8 @@
 
 - **Date:** 2026-12-11
 - **Branch:** `feat/geo-auto-track` (off `raw`, the repo's default branch)
-- **Status:** draft — pending Jacob's approval after builder check
+- **Status:** builder-checked; corrections applied — awaiting Jacob's
+  answers (§Open items) + approval
 - **Author:** Garion (agent) with Jacob (owner)
 
 ## Intent and why
@@ -40,7 +41,7 @@ All paths relative to repo root; line numbers from `feat/geo-auto-track`
 
 - `geo` command: `Blink/Commands/geo.m:105` (`geo_main`), dispatch at
   :116; `track|lock|stop|current|last|authorize`; registered in
-  `Blink/Resources/blinkCommandsDictionary.plist:126-131`.
+  `Resources/blinkCommandsDictionary.plist:126-131`.
 - `GeoManager` (`Blink/GeoManager.m`, header `Blink/GeoManager.h:40-54`)
   is an **app-global singleton** (`dispatch_once`, m:132-139). It is
   **not per-session**; ivars `CLLocationManager *_locManager`,
@@ -54,8 +55,15 @@ All paths relative to repo root; line numbers from `feat/geo-auto-track`
 - `start` sets `desiredAccuracy = 100000` (low precision),
   `allowsBackgroundLocationUpdates = YES`,
   `pausesLocationUpdatesAutomatically = NO`, then
-  `startUpdatingLocation`. No `UIBackgroundTaskIdentifier` use anywhere;
-  background survival relies solely on the background-location mode.
+  `startUpdatingLocation`. Background survival is *not* solely the
+  location mode: the app also runs a background-extension task whose
+  grace timer (`Blink/AppDelegate.m:53,178-202`) calls
+  `SceneDelegate.suspendActiveMachines()` ≈≤5 min after all scenes
+  background (device lock: immediately, AppDelegate.m:161-176),
+  suspending machines regardless of tracking state. Net effect of
+  tracking on: the *process* stays alive — ssh/tunnel sessions stay
+  fully live indefinitely; mosh children park per Blink's existing
+  suspend design and resume instantly from encoded state (E9).
 - `lockInDistance:` (m:159-171) is the high-accuracy geofence variant;
   its exit-trip posts `BLGeoLockNotification` (m:184-187) whose banner
   says sessions are terminated — but **no observer exists in the repo**
@@ -125,7 +133,7 @@ All paths relative to repo root; line numbers from `feat/geo-auto-track`
 
 - Dispatch: `Frameworks/ios_system/ios_system.m:2187` (`ios_system`),
   command tables are plists; Blink registers
-  `Blink/Resources/blinkCommandsDictionary.plist` via
+  `Resources/blinkCommandsDictionary.plist` via
   `Blink/Terminal/TerminalEnvironment.swift:134-140`; extra
   sideLoading commands are disabled (TerminalEnvironment.swift:124).
 - `MCPSession._runCommand:` (`Sessions/MCPSession.m:~155-246`) per
@@ -135,11 +143,11 @@ All paths relative to repo root; line numbers from `feat/geo-auto-track`
   acquire/release site.
 - **Long-lived candidates** (evidence):
   - `telnet` and alias `rlogin` → `telnet_main`
-    (`Blink/Resources/commandDictionary.plist:362-367, 285-291`),
+    (`Resources/commandDictionary.plist:362-367, 285-291`),
     session-like, holds TCP until user quits; source external.
   - `nc` (`netcat`) → `netcat_main` (plist:222-228), long-lived capable
     (listen/relay modes); source external.
-  - `udptunnel` → `udptunnel_main` (`Blink/Commands/udptunnel.m:583`),
+  - `udptunnel` → `udptunnel_main` (`Blink/Commands/udptunnel/udptunnel.m:583`),
     long-lived select() relay, **source in tree**.
   - `nslookup` (plist:229-235) has an interactive REPL but is
     **excluded** by decision (borderline, DNS-utility not a session).
@@ -213,9 +221,11 @@ All paths relative to repo root; line numbers from `feat/geo-auto-track`
   have no `BKHosts` entity; they follow the global switch only).
 - N5. No persisting host alias into mosh restore metadata (v1; noted in
   "later work").
-- N6. No new notifications/banners for auto start/stop (the existing
-  Geo menu toggle already reflects tracking state for free:
-  BlinkMenu.m:329-336).
+- N6. No new notifications/banners for auto start/stop (the Geo
+  quick-action menu item reflects tracking by reading
+  `GeoManager.shared.traking` at menu-build —
+  BlinkMenu.m:329-336 — free in practice; the matrix includes a
+  rebuild check).
 
 ## Anti-goals (failure conditions)
 
@@ -300,7 +310,10 @@ Rules:
    (clamp at 0 + reconcile) but call sites pair them via acquire tokens
    (below) so imbalance should not occur.
 7. `BLGeoTrackStateChangeNotification` continues to be posted by
-   `start`/`stop` unchanged — menu/UI stay correct for free.
+   `start`/`stop` unchanged. Its sole observer is
+   `Blink/SpaceController.swift:297,1124-1126` (layout);
+   `BlinkMenu.m:329-336` instead reads `GeoManager.shared.traking` at
+   menu-build time for the Geo quick-action state.
 
 ### 2. Policy
 
@@ -335,10 +348,16 @@ typedef NS_ENUM(NSInteger, BKGeoTrackMode) {
 
 Decode in `initWithCoder` (BKHosts.m:50-83), encode in
 `encodeWithCoder` (:85-109), add to `initWithAlias`/`saveHost`
-param plumbing (`BKHosts.m` save path around :236-344), and to the
-iCloud `CKRecord` mapping (`recordFromHost:`/`hostFromRecord:`,
-BKHosts.m:421-452/454-486) **[hard requirement — silently drops on sync
-otherwise]**. No ssh_config export changes (not an ssh-config concept).
+param plumbing (`BKHosts.m` save path around :236-344).
+**v1 decision [builder call, Jacob may veto]: NOT added to the iCloud
+`CKRecord` mapping** (`recordFromHost:`/`hostFromRecord:`,
+BKHosts.m:421-452/454-486) — the production CloudKit schema lives
+upstream, and `CKRecordSaveAllKeys` saves
+(Settings/Network/BKiCloudSyncHandler.m:229-231) can fail in
+production for unmapped fields, risking host-edit sync as a whole.
+v1 keeps the per-host override device-local (E10); the PR description
+flags CK adoption as an upstream follow-up. No ssh_config export
+changes (not an ssh-config concept).
 
 ### 3. Hook points (ssh)
 
@@ -357,20 +376,16 @@ exception then completion) — the `_geoAcquired` token provides that.
 
 | # | Site | Action |
 |---|------|--------|
-| M1 | `mosh.swift` — after `MoshServerParams` success guard (mosh.swift:232-235), before `mosh_main` (:246-283) — fresh connect AND resume re-entry both pass here (mosh.swift:119-122, 259-260) | if `geoAutoPolicyForHostAlias:` → `geoAutoAcquire` (host alias present) ; store token on BlinkMosh |
+| M1 | `mosh.swift` — single acquire at `moshMain(_: MoshParams)` entry (mosh.swift:246), reached by **both** the fresh path (:119-141 → mosh_main at :267) and the resume re-entry (:119-122, 259-260). Builder-check correction: the `MoshServerParams` guard (mosh.swift:232-235) exists only on the fresh path, so the alias must be carried in code — the fresh path sets a `geoHostAlias` property on the new `BlinkMosh` from the parsed `MoshCommand` (the alias is local to `main()`'s else-branch; `MoshParams` has no alias field); the resume instance leaves it nil. | if `geoAutoPolicyForHostAlias:geoHostAlias` (nil → E2 master default) → `geoAutoAcquire`; store token on BlinkMosh |
 | M2 | `mosh.swift` — the single return of the mosh run (`main`/`moshMain` end, incl. natural end and kill) | if token && `!sessionParams.hasEncodedState` → release, clear token |
 | M3 | `mosh.swift` — suspend capture path (`stateCallback`/suspend, mosh.swift:87-95, 500s-540s) | if token && `hasEncodedState` → release, clear token (suspend ≠ live) |
 
-Exactly one of M2/M3 fires per acquired run (token); resume re-entry
-goes through M1 again as a brand-new acquire (E1, E3). Builder MUST
-verify the suspend termination path actually returns through M2 — if
-suspend does *not* return from `mosh_main` but parks, M3 is the only
-release; either way the token invariant holds. Reconcile (R1) is the
-backstop against any residual drift.
-
-Policy lookup M1: fresh connect resolves
-`BKHosts.withHost()` → alias tri-state; resume path has **no alias**
-→ `geoAutoPolicyForHostAlias:nil` → master switch (E2).
+Token note (builder check ratified): state encode happens *before*
+`mosh_main` returns (`stateCallback`/`onStateEncoded`,
+mosh.swift:87-95, 542-548), so M3 releases at suspend-encode and M2 is
+a harmless no-op afterwards; the token guarantees exactly-once release
+per acquired run. Resume re-entry acquires fresh at M1 with a nil
+alias (E2). Reconcile (R1) is the backstop against any residual drift.
 
 ### 5. Hook points (non-host long-lived commands)
 
@@ -387,7 +402,7 @@ Excluded by decision: `nslookup` (REPL but DNS-utility), all one-shots.
 
 | # | Site | Action |
 |---|------|--------|
-| R1 | `SceneDelegate` scene transitions already funnel `suspendActiveMachines` / `resume` (SceneDelegate.swift:156-163, 169-184, 233-257; AppDelegate.m:161-176) | on foreground (sceneWillEnterForeground) and after background suspend completes → `[GeoManager.shared geoAutoReconcile]`: if `_autoSessionCount == 0 && _autoTrackingActive && !_userTrackRequested && !_userLockActive` → stop |
+| R1 | Suspend/resume funnels: foreground (`sceneWillEnterForeground`, SceneDelegate.swift:156-163), resume (:169-184), background grace expiry (AppDelegate.m:178-202) and device lock (AppDelegate.m:161-176 → `suspendActiveMachines`, SceneDelegate.swift:233-257) | at each → `[GeoManager.shared geoAutoReconcile]`: if `_autoSessionCount == 0 && _autoTrackingActive && !_userTrackRequested && !_userLockActive` → stop |
 
 R1 is deliberately conservative (it uses the counter, not a full
 registry derive — Approach B was rejected); it only corrects the
@@ -397,10 +412,13 @@ battery-sensitive one.
 ### 7. Settings UI
 
 - Master switch: in `Settings/SettingsView.swift`
-  `Section("Configuration")` (:154-191), mirror the existing Auto Lock
-  simple-toggle row: a `Toggle` bound to
-  `BKUserConfigurationManager.userConfiguration[BKUserConfigAutoGeoTrack]`
-  with caption "Keep location tracking active while remote sessions are
+  `Section("Configuration")` (:154-191), add an inline `Toggle` row —
+  do NOT mirror the Auto Lock row, which is a storyboard
+  `RowWithStoryBoardId` (SettingsView.swift:175-181); inline Toggles
+  exist elsewhere in the Settings SwiftUI files. Binding uses the
+  class API `BKUserConfigurationManager.userSettingsValue(forKey:)` /
+  `setUserSettingsValue(_:forKey:)` (.h:35-45), not a dictionary.
+  Caption: "Keep location tracking active while remote sessions are
   live (background battery trade-off)". Toggling OFF calls
   `geoAutoFeatureToggledOff` (stops auto-owned tracking immediately;
   re-enable arms on next event).
@@ -436,12 +454,26 @@ battery-sensitive one.
 - **E8 [builder call]:** acquire while tracking already user-owned:
   count still increments (needed for later correct stop accounting) but
   no state change occurs.
+- **E9 [builder call — Jacob to confirm]:** the backgrounded story is
+  process-level, consistent with Blink's existing suspend design: with
+  tracking on, the process stays alive and ssh/tunnel sessions remain
+  fully live while backgrounded; mosh children park at the grace
+  suspend (≈5 min) or device lock exactly as they do today, the auto
+  token releases at those suspend events, and resume re-acquires
+  instantly from encoded state. The reconcile sites include the
+  suspend funnels (R1). Without this reading the feature would appear
+  to "stop working" ≈5 min after backgrounding a mosh session — the
+  matrix (§9) is written with this semantics.
+- **E10 [builder call, Jacob may veto]:** per-host override is
+  device-local in v1 (no CloudKit field; §2 rationale, upstream
+  follow-up).
 
 ### 9. Verification
 
-Unit tests (pure logic, simulator-runnable; target existence on the Mac
-to be confirmed with `xcodebuild -list` — if `BlinkTests` is absent,
-logic tests are deferred and the manual matrix below is authoritative):
+Unit tests (pure logic, simulator-runnable; the `BlinkTests` target
+was confirmed to exist with test files by the builder check — new test
+code is co-located into an **existing** BlinkTests file per the
+zero-pbxproj rule):
 
 - policy: master off → no acquire; ssh inherit → on; per-host on/off;
   nil-alias → master only; command policy.
@@ -457,7 +489,8 @@ simulator cannot background-keep-alive):
 | ssh exits/`^D` | track off |
 | ssh killed by network drop | track off |
 | ssh connect with per-host Off | no track |
-| mosh connect → background app → sessions live | Blink survives background; track on |
+| mosh connect → app backgrounded within grace window | process stays alive; track on; ssh/tunnels fully live |
+| mosh backgrounded past grace expiry / device lock (E9) | mosh parks (Blink's design), auto token releases; track continues only if ssh/tunnel still live; foreground resume re-acquires instantly |
 | mosh suspend (ESC + scene suspend) then resume | release on suspend, acquire on resume; track on while resumed |
 | mosh final disconnect | track off |
 | kill Blink during live mosh (cold restore next launch) | restored session: track follows master default |
@@ -555,9 +588,16 @@ exists; `.github/` holds only an issue template + this CI):**
   `CHANGELOG.old.md` is frozen history and no `CHANGELOG.md` exists on
   `raw`).
 
-## Open items for Jacob
+## Open items for Jacob (after builder check)
 
-1. **Master-switch shipped default OFF** (safe: no surprise location
+1. **E9 — the backgrounded-mosh reading (§8):** process-level
+   protection consistent with Blink's existing suspend design (ssh/
+   tunnels fully live while backgrounded; mosh parks at the ≈5-min
+   grace suspend or device lock and resumes instantly; the feature
+   does NOT fight that pipeline). Confirm — it shapes the matrix and
+   the release-note promise.
+2. **Master-switch shipped default OFF** (safe: no surprise location
    prompt at first connect for existing users). Confirm or override.
-2. The semantics in §8 E4/E5/E7/E8 are builder-marked (my calls) — veto
-   anything that reads wrong.
+3. **E10 — per-host override device-local in v1** (CK field adoption
+   left as an upstream follow-up). Veto if you want CK sync now.
+4. Builder-marked calls E4/E5/E7/E8 — veto anything that reads wrong.
