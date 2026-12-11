@@ -2,8 +2,8 @@
 
 - **Date:** 2026-12-11
 - **Branch:** `feat/geo-auto-track` (off `raw`, the repo's default branch)
-- **Status:** builder-checked; corrections applied — awaiting Jacob's
-  answers (§Open items) + approval
+- **Status:** builder-checked; open items answered (E9, default OFF,
+  E10 confirmed 2026-12-11) — awaiting final doc approval
 - **Author:** Garion (agent) with Jacob (owner)
 
 ## Intent and why
@@ -331,7 +331,7 @@ non-host long-lived command (telnet/rlogin/nc/udptunnel) → master switch only
 Master switch storage: `BKUserConfigurationManager` key
 `BKUserConfigAutoGeoTrack = @"autoGeoTrack"` ( UserDefaults
 `userSettings` dict, pattern of `BKUserConfigAutoLock`).
-**Default: OFF [builder/Garion call — flag for Jacob: a shipped-ON
+**Default: OFF [confirmed by Jacob — a shipped-ON
 default would trigger an unexpected location prompt at first connect for
 existing users; OFF is the App-Store-safe default].**
 
@@ -349,7 +349,7 @@ typedef NS_ENUM(NSInteger, BKGeoTrackMode) {
 Decode in `initWithCoder` (BKHosts.m:50-83), encode in
 `encodeWithCoder` (:85-109), add to `initWithAlias`/`saveHost`
 param plumbing (`BKHosts.m` save path around :236-344).
-**v1 decision [builder call, Jacob may veto]: NOT added to the iCloud
+**v1 decision [confirmed by Jacob]: NOT added to the iCloud
 `CKRecord` mapping** (`recordFromHost:`/`hostFromRecord:`,
 BKHosts.m:421-452/454-486) — the production CloudKit schema lives
 upstream, and `CKRecordSaveAllKeys` saves
@@ -454,7 +454,7 @@ battery-sensitive one.
 - **E8 [builder call]:** acquire while tracking already user-owned:
   count still increments (needed for later correct stop accounting) but
   no state change occurs.
-- **E9 [builder call — Jacob to confirm]:** the backgrounded story is
+- **E9 [confirmed by Jacob 2026-12-11]:** the backgrounded story is
   process-level, consistent with Blink's existing suspend design: with
   tracking on, the process stays alive and ssh/tunnel sessions remain
   fully live while backgrounded; mosh children park at the grace
@@ -464,7 +464,7 @@ battery-sensitive one.
   suspend funnels (R1). Without this reading the feature would appear
   to "stop working" ≈5 min after backgrounding a mosh session — the
   matrix (§9) is written with this semantics.
-- **E10 [builder call, Jacob may veto]:** per-host override is
+- **E10 [confirmed by Jacob 2026-12-11]:** per-host override is
   device-local in v1 (no CloudKit field; §2 rationale, upstream
   follow-up).
 
@@ -588,16 +588,10 @@ exists; `.github/` holds only an issue template + this CI):**
   `CHANGELOG.old.md` is frozen history and no `CHANGELOG.md` exists on
   `raw`).
 
-## Open items for Jacob (after builder check)
+## Open items for Jacob — ANSWERED 2026-12-11
 
-1. **E9 — the backgrounded-mosh reading (§8):** process-level
-   protection consistent with Blink's existing suspend design (ssh/
-   tunnels fully live while backgrounded; mosh parks at the ≈5-min
-   grace suspend or device lock and resumes instantly; the feature
-   does NOT fight that pipeline). Confirm — it shapes the matrix and
-   the release-note promise.
-2. **Master-switch shipped default OFF** (safe: no surprise location
-   prompt at first connect for existing users). Confirm or override.
-3. **E10 — per-host override device-local in v1** (CK field adoption
-   left as an upstream follow-up). Veto if you want CK sync now.
-4. Builder-marked calls E4/E5/E7/E8 — veto anything that reads wrong.
+1. **E9 backgrounded-mosh reading** — confirmed.
+2. **Master-switch shipped default OFF** — confirmed.
+3. **E10 per-host override device-local in v1** — confirmed.
+4. E4/E5/E7/E8 remain builder-marked calls, recorded in §8 for Jacob
+   to veto while reading the doc.
