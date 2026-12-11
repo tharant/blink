@@ -2,8 +2,8 @@
 
 - **Date:** 2026-12-11
 - **Branch:** `feat/geo-auto-track` (off `raw`, the repo's default branch)
-- **Status:** builder-checked; open items answered (E9, default OFF,
-  E10 confirmed 2026-12-11) — awaiting final doc approval
+- **Status:** approved by Jacob 2026-12-11 (open items answered; E9,
+  default OFF, E10 confirmed; builder calls reviewed)
 - **Author:** Garion (agent) with Jacob (owner)
 
 ## Intent and why
