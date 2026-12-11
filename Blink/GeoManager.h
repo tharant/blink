@@ -51,6 +51,20 @@ extern NSString * BLGeoTrackStateChangeNotification;
 - (NSString *)lastJSONN:(int)n;
 - (NSString *)currentJSON;
 
+// GeoAutomation — refcounted keep-alive tracking for live remote sessions.
+// State machine rules: docs/superpowers/specs/2026-12-11-geo-auto-track-design.md §1,
+// policy: §2.
+- (void)geoAutoAcquire;           // +1 qualifying session; start per rules
+- (void)geoAutoRelease;           // -1 (clamped); stop per rules
+- (void)geoUserStart;             // manual track (geo track / quick action / keybinding)
+- (void)geoUserStop;              // manual stop (geo stop / quick action)
+- (void)geoAutoFeatureToggledOff; // master switch turned off
+- (void)geoAutoReconcile;         // suspend-funnel backstop
++ (BOOL)geoAutoPolicyForHostAlias:(NSString * _Nullable)alias; // nil → master only
++ (BOOL)geoAutoPolicyForLongLivedCommand;                      // master only
+// TEST HOOK: forces the automation session counter (state machine tests).
+- (void)_geoAutoTestSetSessionCount:(NSInteger)count;
+
 @end
 
 NS_ASSUME_NONNULL_END

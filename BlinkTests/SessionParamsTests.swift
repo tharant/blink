@@ -82,3 +82,165 @@ class SessionParamsTests: XCTestCase {
     return unarchiver?.decodeObject(of: MCPParams.self, forKey: "params")
   }
 }
+
+// GeoAutoTests drives the GeoAutomation state machine co-located in GeoManager
+// (design: docs/superpowers/specs/2026-12-11-geo-auto-track-design.md §1/§2/§8).
+// Not runnable locally (no Xcode); CI gate at Task 5.
+final class GeoAutoTests: XCTestCase {
+
+  override func setUp() {
+    super.setUp()
+    // Master ON is the precondition of the state machine tests; the one test
+    // that needs it off flips it explicitly in its body.
+    BKUserConfigurationManager.setUserSettingsValue(true, forKey: BKUserConfigAutoGeoTrack)
+  }
+
+  override func tearDown() {
+    // GeoManager is a singleton and the master switch persists in defaults:
+    // restore master OFF, stop, and drop automation ownership per the design.
+    // The test-hook count reset keeps the suite order-independent (the counter
+    // intentionally survives a feature toggle, so it must be forced here).
+    BKUserConfigurationManager.setUserSettingsValue(false, forKey: BKUserConfigAutoGeoTrack)
+    GeoManager.shared()._geoAutoTestSetSessionCount(0)
+    GeoManager.shared().geoUserStop()
+    GeoManager.shared().geoAutoFeatureToggledOff()
+    super.tearDown()
+  }
+
+  func testPolicyMasterOffAlwaysNo() {
+    BKUserConfigurationManager.setUserSettingsValue(false, forKey: BKUserConfigAutoGeoTrack)
+    XCTAssertFalse(GeoManager.geoAutoPolicy(forHostAlias: nil))
+    XCTAssertFalse(GeoManager.geoAutoPolicy(forHostAlias: "x"))
+    XCTAssertFalse(GeoManager.geoAutoPolicyForLongLivedCommand())
+  }
+
+  func testPolicyNilAliasFollowsMaster() {
+    XCTAssertTrue(GeoManager.geoAutoPolicy(forHostAlias: nil))
+    XCTAssertTrue(GeoManager.geoAutoPolicyForLongLivedCommand())
+  }
+
+  func testAcquireStartsReleaseStops() {
+    GeoManager.shared().geoAutoAcquire()
+    XCTAssertTrue(GeoManager.shared().traking)
+
+    GeoManager.shared().geoAutoRelease()
+    XCTAssertFalse(GeoManager.shared().traking)
+  }
+
+  func testReleaseWithoutAcquireIsClamped() {
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoRelease()
+    GeoManager.shared().geoAutoRelease() // imbalance: clamped at zero
+    GeoManager.shared().geoAutoAcquire()
+    XCTAssertTrue(GeoManager.shared().traking,
+                  "the clamp must not poison the counter")
+  }
+
+  func testUserTrackSurvivesSessionRelease() {
+    GeoManager.shared().geoUserStart()
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoRelease()
+    XCTAssertTrue(GeoManager.shared().traking,
+                  "automation must never cancel user-initiated tracking (G4)")
+
+    GeoManager.shared().geoUserStop()
+    XCTAssertFalse(GeoManager.shared().traking)
+  }
+
+  func testAcquireWhileUserOwned() {
+    GeoManager.shared().geoUserStart()
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoRelease()
+    XCTAssertTrue(GeoManager.shared().traking,
+                  "acquire/release while user-owned must not change state (E8)")
+  }
+
+  func testToggleOffStopsOnlyAutoTrack() {
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoFeatureToggledOff()
+    XCTAssertFalse(GeoManager.shared().traking)
+
+    GeoManager.shared().geoUserStart()
+    GeoManager.shared().geoAutoFeatureToggledOff()
+    XCTAssertTrue(GeoManager.shared().traking,
+                  "master switch off must not stop user-owned tracking (E6)")
+  }
+
+  func testUserStopSuppressesRearmUntilBoundary() {
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoUserStop()
+    XCTAssertFalse(GeoManager.shared().traking)
+
+    GeoManager.shared().geoAutoRelease()
+    GeoManager.shared().geoAutoRelease()
+    GeoManager.shared().geoAutoAcquire()
+    XCTAssertTrue(GeoManager.shared().traking,
+                  "the next qualifying session boundary re-arms tracking (E5)")
+  }
+
+  func testReconcileDoesNotStopWhileCounted() {
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoAcquire()
+    GeoManager.shared().geoAutoReconcile()
+    XCTAssertTrue(GeoManager.shared().traking,
+                  "reconcile must not stop while sessions are counted")
+
+    GeoManager.shared()._geoAutoTestSetSessionCount(0)
+    GeoManager.shared().geoAutoReconcile()
+    XCTAssertFalse(GeoManager.shared().traking)
+  }
+
+  // Per-host mode matrix. `BKHosts.withHost:` returns nil for an unknown alias
+  // (BlinkConfig/BKHosts.m `withHost:` looks up the loaded list only), which
+  // certifies the resolver's unknown-alias path and makes a saved-host lookup
+  // reliable. There is no host-delete API, so a single temporary host with a
+  // unique alias is reused for the whole matrix and the hosts archive file is
+  // removed before the test returns.
+  func testPolicySavedHostModeMatrix() {
+    let unknown = "__geo_auto_test_unknown_host__"
+    XCTAssertTrue(GeoManager.geoAutoPolicy(forHostAlias: unknown),
+                  "unknown alias falls back to the master switch")
+
+    BKHosts.loadHosts()
+    let alias = "__geo_auto_test_host__"
+    guard let host = BKHosts.saveHost(
+      alias,
+      withNewHost: alias,
+      hostName: "geo-auto-test.invalid",
+      sshPort: "22",
+      user: "geoauto",
+      password: nil,
+      hostKey: "",
+      moshServer: "",
+      moshPredictOverwrite: nil,
+      moshExperimentalIP: BKMoshExperimentalIPNone,
+      moshPortRange: "",
+      startUpCmd: "",
+      prediction: BKMoshPredictionAdaptive,
+      proxyCmd: nil,
+      proxyJump: nil,
+      sshConfigAttachment: "",
+      fpDomainsJSON: "",
+      agentForwardPrompt: BKAgentForwardNo,
+      agentForwardKeys: [],
+      geoTrack: BKGeoTrackMode.inherit.rawValue
+    ) else {
+      XCTFail("the temporary host could not be saved")
+      return
+    }
+
+    // GeoTrack values are pinned by Task 4 (Inherit = 0, On = 1, Off = 2).
+    XCTAssertTrue(GeoManager.geoAutoPolicy(forHostAlias: alias),
+                  "Inherit follows the master switch (ON)")
+    host.geoTrack = BKGeoTrackMode.off.rawValue
+    XCTAssertFalse(GeoManager.geoAutoPolicy(forHostAlias: alias),
+                  "hosts forcing Off suppress auto tracking")
+    host.geoTrack = BKGeoTrackMode.on.rawValue
+    XCTAssertTrue(GeoManager.geoAutoPolicy(forHostAlias: alias),
+                  "hosts forcing On keep auto tracking")
+
+    try? FileManager.default.removeItem(
+      at: URL(fileURLWithPath: BlinkPaths.blinkHostsFile()))
+  }
+}

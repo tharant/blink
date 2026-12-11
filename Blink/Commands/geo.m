@@ -124,7 +124,7 @@ int geo_main(int argc, char *argv[]) {
         output = @"Location tracking is already started.";
         return;
       }
-      [[GeoManager shared] start];
+      [[GeoManager shared] geoUserStart];
       output = @"Location tracking is started.";
       return;
     } else if ([@"lock" isEqual:action] && argc == 3) {
@@ -160,7 +160,7 @@ int geo_main(int argc, char *argv[]) {
       output = [NSString stringWithFormat:@"Location locked within %@ meters.", distance];
       return;
     } else if ([@"stop" isEqual:action]) {
-      [[GeoManager shared] stop];
+      [[GeoManager shared] geoUserStop];
       output = @"Location tracking is stopped.";
       return;
     } else if ([@"current" isEqual:action]) {
