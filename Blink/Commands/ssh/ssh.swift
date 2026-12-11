@@ -58,6 +58,9 @@ public func blink_ssh_main(argc: Int32, argv: Argv) -> Int32 {
   var stdout = OutputStream(file: thread_stdout)
   var stderr = OutputStream(file: thread_stderr)
   private var _mcp: MCPSession;
+  // Set while this session holds a geo auto-track acquisition; the token
+  // guarantees a single release in kill() (design spec §3 S1-S3).
+  private var _geoAcquired = false
 
   var exitCode: Int32 = 0
   var ptyRequested = false
@@ -204,6 +207,16 @@ public func blink_ssh_main(argc: Int32, argv: Argv) -> Int32 {
       conn.handleSessionException = { error in
         print("Exception received \(error)", to: &self.stderr)
         self.kill()
+      }
+
+      // Geo auto-track (design spec §3 S1/S2): a single acquire per
+      // established connection, covering interactive-shell, exec and
+      // blocking-tunnel uses (cmd.startsSession || cmd.blocks). `-O`
+      // control ops and scp/sftp are excluded — they neither start
+      // sessions nor block, or don't route through this path.
+      if (cmd.startsSession || cmd.blocks) && GeoManager.geoAutoPolicy(forHostAlias: cmd.hostAlias) {
+        self._geoAcquired = true
+        GeoManager.shared().geoAutoAcquire()
       }
 
       if cmd.startsSession {
@@ -522,6 +535,12 @@ public func blink_ssh_main(argc: Int32, argv: Argv) -> Int32 {
   }
 
   @objc public func kill() {
+    // Release geo auto-tracking exactly once per acquired connection (spec §3 S3).
+    if _geoAcquired {
+      _geoAcquired = false
+      GeoManager.shared().geoAutoRelease()
+    }
+
     // Cancelling here makes sure the flows are cancelled.
     // Trying to do it at the runloop has the issue that flows may continue running.
     print("Kill received")
