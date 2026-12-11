@@ -401,6 +401,63 @@ fileprivate struct FieldAgentForwardKeys: View {
   }
 }
 
+// Per-host Auto Geo Track override. Pickers are co-located with HostView
+// (the AgentForwardPromptPickerView idiom); values match BKGeoTrackMode
+// (BKHosts.h): Inherit = 0, On = 1, Off = 2.
+fileprivate struct AutoGeoTrackPickerView: View {
+  @Binding var currentValue: Int
+
+  static let options: [(value: Int, label: String, hint: String)] = [
+    (0, "Global default", "Follow the Auto Geo Track master switch in Settings → Configuration"),
+    (1, "On", "Location tracking stays active for this host's live sessions"),
+    (2, "Off", "Location tracking is never started for this host's sessions"),
+  ]
+
+  static func option(for value: Int) -> (value: Int, label: String, hint: String) {
+    options.first(where: { $0.value == value }) ?? options[0]
+  }
+
+  var body: some View {
+    List {
+      Section(footer: Text(AutoGeoTrackPickerView.option(for: currentValue).hint)) {
+        ForEach(AutoGeoTrackPickerView.options, id: \.value) { option in
+          HStack {
+            Text(option.label).tag(option.value)
+            Spacer()
+            Checkmark(checked: currentValue == option.value)
+          }
+          .contentShape(Rectangle())
+          .onTapGesture { currentValue = option.value }
+        }
+      }
+    }
+    .listStyle(InsetGroupedListStyle())
+    .navigationTitle("Auto Geo Track")
+  }
+}
+
+fileprivate struct FieldAutoGeoTrack: View {
+  @Binding var value: Int
+  var enabled: Bool
+
+  var body: some View {
+    Row(
+      content: {
+        HStack {
+          FormLabel(text: "Auto Geo Track")
+          Spacer()
+          Text(AutoGeoTrackPickerView.option(for: value).label).font(.system(.subheadline)).foregroundColor(.secondary)
+        }
+      },
+      details: {
+        AutoGeoTrackPickerView(
+          currentValue: enabled ? $value : .constant(value)
+        )
+      }
+    ).disabled(!enabled)
+  }
+}
+
 struct FieldTextArea: View {
   private let _label: String
   @Binding private var value: String
@@ -463,6 +520,7 @@ struct HostView: View {
 
   @State private var _agentForwardPrompt: BKAgentForward = BKAgentForwardNo
   @State private var _agentForwardKeys: [String] = []
+  @State private var _geoTrack: Int = 0
 
   @State private var _errorMessage: String = ""
 
@@ -478,6 +536,7 @@ struct HostView: View {
     _iCloudVersion = iCloudVersion
     _reloadList = reloadList
     _conflictedICloudHost = host?.iCloudConflictCopy
+    _geoTrack = Int(host?.geoTrack ?? 0)
   }
 
   init(duplicatingHost host: BKHosts, reloadList: @escaping () -> ()) {
@@ -486,6 +545,7 @@ struct HostView: View {
     _iCloudVersion = false
     _reloadList = reloadList
     _conflictedICloudHost = nil
+    _geoTrack = Int(host.geoTrack)
   }
 
   private func _usageHint() -> String {
@@ -547,6 +607,7 @@ struct HostView: View {
         Field("ProxyCmd",  $_proxyCmd,  next: "ProxyJump", placeholder: "ssh -W %h:%p bastion", enabled: _enabled)
         Field("ProxyJump", $_proxyJump, next: "Server",    placeholder: "bastion1,bastion2", enabled: _enabled)
         FieldTextArea("SSH Config", $_sshConfigAttachment, enabled: _enabled)
+        FieldAutoGeoTrack(value: $_geoTrack, enabled: _enabled)
       }
 
       Section(
@@ -725,7 +786,8 @@ struct HostView: View {
       sshConfigAttachment: _sshConfigAttachment == HostView.__sshConfigAttachmentExample ? "" : _sshConfigAttachment,
       fpDomainsJSON: FileProviderDomain.toJson(list: _domains),
       agentForwardPrompt: _agentForwardPrompt,
-      agentForwardKeys: _agentForwardPrompt == BKAgentForwardNo ? [] : _agentForwardKeys
+      agentForwardKeys: _agentForwardPrompt == BKAgentForwardNo ? [] : _agentForwardKeys,
+      geoTrack: _geoTrack
     )
 
     guard let host = savedHost else {
@@ -779,7 +841,8 @@ struct HostView: View {
       sshConfigAttachment: iCloudHost.sshConfigAttachment,
       fpDomainsJSON: iCloudHost.fpDomainsJSON,
       agentForwardPrompt: BKAgentForward(UInt32(iCloudHost.agentForwardPrompt?.intValue ?? 0)),
-      agentForwardKeys: iCloudHost.agentForwardKeys
+      agentForwardKeys: iCloudHost.agentForwardKeys,
+      geoTrack: iCloudHost.geoTrack
     )
 
     BKHosts.updateHost(

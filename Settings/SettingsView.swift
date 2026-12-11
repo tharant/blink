@@ -41,6 +41,7 @@ struct SettingsView: View {
   @State private var _blinkVersion = UIApplication.blinkShortVersion() ?? ""
   @State private var _iCloudSyncOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigiCloud)
   @State private var _autoLockOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigAutoLock)
+  @State private var _autoGeoTrack = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigAutoGeoTrack)
   @State private var _xCallbackUrlOn = BLKDefaults.isXCallBackURLEnabled()
   @State private var _defaultUser = BLKDefaults.defaultUserName() ?? ""
   @StateObject private var _entitlements: EntitlementsManager = .shared
@@ -180,6 +181,21 @@ struct SettingsView: View {
           }
         }, storyBoardId: "BKSecurityConfigurationViewController")
 
+        Toggle(isOn: $_autoGeoTrack) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Auto Geo Track")
+            Text("Keep location tracking active while remote sessions are live")
+              .font(.caption)
+              .foregroundColor(.secondary)
+          }
+        }
+        .onChange(of: _autoGeoTrack) { newValue in
+          BKUserConfigurationManager.setUserSettingsValue(newValue, forKey: BKUserConfigAutoGeoTrack)
+          if !newValue {
+            GeoManager.shared().geoAutoFeatureToggledOff()
+          }
+        }
+
         Row {
           HStack {
             Label("X Callback Url", systemImage: "link")
@@ -241,6 +257,7 @@ struct SettingsView: View {
     .onAppear {
       _iCloudSyncOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigiCloud)
       _autoLockOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigAutoLock)
+      _autoGeoTrack = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigAutoGeoTrack)
       _xCallbackUrlOn = BLKDefaults.isXCallBackURLEnabled()
       _defaultUser = BLKDefaults.defaultUserName() ?? ""
 

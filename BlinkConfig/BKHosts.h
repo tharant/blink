@@ -40,6 +40,14 @@ enum BKMoshPrediction {
   BKMoshPredictionExperimental
 };
 
+// Auto Geo Track per-host override (design: geo auto-track §2).
+// Device-local in v1 — deliberately NOT mapped to CKRecord (E10).
+typedef NS_ENUM(NSInteger, BKGeoTrackMode) {
+  BKGeoTrackInherit = 0,
+  BKGeoTrackOn = 1,
+  BKGeoTrackOff = 2
+};
+
 enum BKMoshExperimentalIP {
   BKMoshExperimentalIPNone,
   BKMoshExperimentalIPLocal,
@@ -69,6 +77,7 @@ enum BKAgentForward {
 @property (nonatomic, strong) NSNumber *moshPortEnd;
 @property (nonatomic, strong) NSString *moshStartup;
 @property (nonatomic, strong) NSNumber *prediction;
+@property (nonatomic) NSInteger geoTrack;
 @property (nonatomic, strong) NSString *proxyCmd;
 @property (nonatomic, strong) NSString *proxyJump;
 @property (nonatomic, strong) CKRecordID *iCloudRecordId;
@@ -104,6 +113,7 @@ enum BKAgentForward {
            fpDomainsJSON:(NSString *)fpDomainsJSON
       agentForwardPrompt:(enum BKAgentForward)agentForwardPrompt
         agentForwardKeys:(NSArray<NSString *> *)agentForwardKeys
+                geoTrack:(NSInteger)geoTrack
 ;
 + (void)_replaceHost:(BKHosts *)newHost;
 + (void)updateHost:(NSString *)host withiCloudId:(CKRecordID *)iCloudId andLastModifiedTime:(NSDate *)lastModifiedTime;
@@ -133,6 +143,7 @@ moshPredictOverwrite:(NSString *)moshPredictOverwrite
 sshConfigAttachment:(NSString *)sshConfigAttachment
       fpDomainsJSON:(NSString *)fpDomainsJSON
  agentForwardPrompt:(enum BKAgentForward)agentForwardPrompt
-   agentForwardKeys:(NSArray<NSString *> *)agentForwardKeys;
+   agentForwardKeys:(NSArray<NSString *> *)agentForwardKeys
+           geoTrack:(NSInteger)geoTrack;
 
 @end

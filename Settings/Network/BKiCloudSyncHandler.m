@@ -317,6 +317,7 @@ sshConfigAttachment:updatedHost.sshConfigAttachment
       fpDomainsJSON:updatedHost.fpDomainsJSON
  agentForwardPrompt:updatedHost.agentForwardPrompt.intValue
    agentForwardKeys:updatedHost.agentForwardKeys
+           geoTrack:BKGeoTrackInherit // E10: geoTrack is device-local (not in the CKRecord mapping; hostFromRecord: yields Inherit)
    ];
   [BKHosts updateHost:updatedHost.host withiCloudId:hostRecord.recordID andLastModifiedTime:hostRecord.modificationDate];
 }

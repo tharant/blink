@@ -70,6 +70,7 @@ static UICKeyChainStore *__get_keychain() {
   _moshPortEnd = [coder decodeObjectOfClasses:numbers forKey:@"moshPortEnd"];
   _moshStartup = [coder decodeObjectOfClasses:strings forKey:@"moshStartup"];
   _prediction = [coder decodeObjectOfClasses:numbers forKey:@"prediction"];
+  _geoTrack = [coder decodeIntegerForKey:@"geoTrack"];
   _lastModifiedTime = [coder decodeObjectOfClass:[NSDate class] forKey:@"lastModifiedTime"];
   _iCloudRecordId = [coder decodeObjectOfClass:[CKRecordID class] forKey:@"iCloudRecordId"];
   _iCloudConflictDetected = [coder decodeObjectOfClasses:numbers forKey:@"iCloudConflictDetected"];
@@ -97,6 +98,7 @@ static UICKeyChainStore *__get_keychain() {
   [encoder encodeObject:_moshPortEnd forKey:@"moshPortEnd"];
   [encoder encodeObject:_moshStartup forKey:@"moshStartup"];
   [encoder encodeObject:_prediction forKey:@"prediction"];
+  [encoder encodeInteger:_geoTrack forKey:@"geoTrack"];
   [encoder encodeObject:_lastModifiedTime forKey:@"lastModifiedTime"];
   [encoder encodeObject:_iCloudRecordId forKey:@"iCloudRecordId"];
   [encoder encodeObject:_iCloudConflictDetected forKey:@"iCloudConflictDetected"];
@@ -126,6 +128,7 @@ sshConfigAttachment:(NSString *)sshConfigAttachment
       fpDomainsJSON:(NSString *)fpDomainsJSON
  agentForwardPrompt:(enum BKAgentForward)agentForwardPrompt
    agentForwardKeys:(NSArray<NSString *> *)agentForwardKeys
+           geoTrack:(NSInteger)geoTrack
 {
   self = [super init];
   if (self) {
@@ -159,6 +162,7 @@ sshConfigAttachment:(NSString *)sshConfigAttachment
     _fpDomainsJSON = fpDomainsJSON;
     _agentForwardPrompt = [NSNumber numberWithInt: agentForwardPrompt];
     _agentForwardKeys = agentForwardKeys;
+    _geoTrack = geoTrack;
   }
   return self;
 }
@@ -232,6 +236,7 @@ sshConfigAttachment:(NSString *)sshConfigAttachment
            fpDomainsJSON:(NSString *)fpDomainsJSON
       agentForwardPrompt:(enum BKAgentForward)agentForwardPrompt
         agentForwardKeys:(NSArray *)agentForwardKeys
+                geoTrack:(NSInteger)geoTrack
 {
   NSString *pwdRef = @"";
   if (password) {
@@ -260,6 +265,7 @@ sshConfigAttachment:(NSString *)sshConfigAttachment
                               fpDomainsJSON:fpDomainsJSON
                          agentForwardPrompt:agentForwardPrompt
                            agentForwardKeys:agentForwardKeys
+                                   geoTrack:geoTrack
     ];
     [__hosts addObject:bkHost];
   } else {
@@ -287,6 +293,7 @@ sshConfigAttachment:(NSString *)sshConfigAttachment
     }
     bkHost.moshStartup = startUpCmd;
     bkHost.prediction = [NSNumber numberWithInt:prediction];
+    bkHost.geoTrack = geoTrack;
     bkHost.proxyCmd = proxyCmd;
     bkHost.proxyJump = proxyJump;
     bkHost.sshConfigAttachment = sshConfigAttachment;
@@ -480,6 +487,7 @@ sshConfigAttachment:(NSString *)sshConfigAttachment
                                    fpDomainsJSON:[hostRecord valueForKey:@"fpDomainsJSON"]
                               agentForwardPrompt:[[hostRecord valueForKey:@"agentForwardPrompt"] intValue]
                                 agentForwardKeys:[hostRecord valueForKey:@"agentForwardKeys"]
+                                        geoTrack:BKGeoTrackInherit
   ];
 
   return host;
