@@ -46,22 +46,29 @@ NS_ASSUME_NONNULL_BEGIN
 /// that run on a shim worker/blocking thread can attach to a valid session.
 - (void)captureCurrentContext;
 
-/// Builds the config JSON consumed by blink_bash_create / the Rust shim.
+/// Builds the config JSON consumed by blink_bash_create / the Rust shim,
+/// including resolved/standardized `tmp` (NSTemporaryDirectory) and the shared
+/// interactive exclusion list.
 + (NSString *)configJSONWithInteractive:(BOOL)interactive
                      extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment;
 
 /// Blink-registered command names that should be exposed to bashkit as host
-/// commands: the union of commandDictionary.plist and
-/// blinkCommandsDictionary.plist minus bashkit's core utils and the
-/// interactive exclusions (ssh, mosh) plus bash itself.
+/// commands: the union of the two live dictionaries (commandDictionary.plist
+/// and blinkCommandsDictionary.plist; extraCommandsDictionary.plist is not
+/// loaded because sideLoading=false) minus bashkit's core utils, the shared
+/// interactive exclusions (ssh, mosh, vim, telnet, rlogin, scp, sftp) and
+/// `bash` itself. `bash` stays available to bashkit as its virtual builtin and
+/// is not in excluded_interactive.
 + (NSArray<NSString *> *)hostCommands;
 
 /// POSIX single-quote escaping; safe to join with spaces for ios_system's
 /// command line parser (it understands the '\'' idiom).
 + (NSString *)shellQuoteToken:(NSString *)token;
 
-/// Thread-local active bridge used by the C host callback (the shim's
-/// host_cb user_data is not part of the create signature).
+/// Thread-local active bridge fallback used by the C host callback when the
+/// shim's host_cb user_data (the create out_ctx pointer) is NULL or not a
+/// BashSessionController. Normal callbacks resolve the owning controller from
+/// user_data first, so multiple shells/tabs route to their own bridge.
 + (void)setActiveBridge:(nullable BashHostBridge *)bridge;
 + (nullable BashHostBridge *)activeBridge;
 
@@ -75,6 +82,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)beginExecute;
 - (void)cancelActiveCommand;
 - (void)waitForActiveCallbacks;
+
+/// The per-bridge ios_system session record (_hostSessionKey) is retained for
+/// the bridge's lifetime. ios_closeSession() is not safe here: it clears the
+/// calling thread's TLS currentSession unconditionally and does not free the
+/// record, which could clobber an unrelated session on the teardown thread.
 
 @end
 

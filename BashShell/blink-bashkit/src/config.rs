@@ -21,6 +21,7 @@ impl Default for LimitsConfig {
 pub struct Config {
     pub cwd: String,
     pub home: String,
+    pub tmp: String,
     pub env: BTreeMap<String, String>,
     pub rc_path: String,
     pub host_commands: Vec<String>,
@@ -40,6 +41,10 @@ impl Config {
         let home = required_string(obj, "home")?;
         validate_abs_path("cwd", &cwd)?;
         validate_abs_path("home", &home)?;
+        let tmp = optional_string(obj, "tmp")?.unwrap_or_default();
+        if !tmp.is_empty() {
+            validate_abs_path("tmp", &tmp)?;
+        }
 
         let env = optional_env(obj)?;
         let rc_path = optional_string(obj, "rc_path")?.unwrap_or_default();
@@ -56,6 +61,7 @@ impl Config {
         Ok(Self {
             cwd,
             home,
+            tmp,
             env,
             rc_path,
             host_commands,

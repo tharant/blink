@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use blink_bashkit::{
     HostFn, HostRequest, HostResponse, OutFn, Shell, ShellError, blink_bash_cancel,
     blink_bash_create, blink_bash_execute, blink_bash_free, blink_bash_free_string,
-    blink_bash_version,
+    blink_bash_last_exit_requested, blink_bash_version,
 };
 
 fn make_config(
@@ -747,4 +747,272 @@ fn rc_outside_home_is_sourced_or_clearly_reported() {
         Err(other) => panic!("expected InvalidConfig, got {other:?}"),
         Ok(_) => panic!("expected InvalidConfig for missing rc_path, got Ok"),
     }
+}
+
+#[test]
+fn ffi_host_and_out_callbacks_receive_out_ctx_as_user_data() {
+    static HOST_UD: AtomicUsize = AtomicUsize::new(0);
+    static OUT_UD: AtomicUsize = AtomicUsize::new(0);
+    static HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn host_cb(
+        user_data: *mut std::ffi::c_void,
+        _name: *const std::ffi::c_char,
+        _argv: *const *const std::ffi::c_char,
+        _argc: std::ffi::c_int,
+        _stdin_bytes: *const std::ffi::c_char,
+        _stdin_len: usize,
+        _cwd: *const std::ffi::c_char,
+        out_stdout: *mut *mut std::ffi::c_char,
+        out_stdout_len: *mut usize,
+        out_stderr: *mut *mut std::ffi::c_char,
+        out_stderr_len: *mut usize,
+        out_exit_code: *mut std::ffi::c_int,
+    ) -> std::ffi::c_int {
+        HOST_UD.store(user_data as usize, Ordering::SeqCst);
+        HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+        let payload = b"ud-out\n";
+        let buf = unsafe { libc::malloc(payload.len()) } as *mut std::ffi::c_char;
+        if buf.is_null() {
+            return 1;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                payload.as_ptr() as *const std::ffi::c_char,
+                buf,
+                payload.len(),
+            );
+            *out_stdout = buf;
+            *out_stdout_len = payload.len();
+            *out_stderr = ptr::null_mut();
+            *out_stderr_len = 0;
+            *out_exit_code = 0;
+        }
+        0
+    }
+
+    unsafe extern "C" fn out_cb(
+        ctx: *mut std::ffi::c_void,
+        _stream: std::ffi::c_int,
+        _bytes: *const std::ffi::c_char,
+        _len: usize,
+    ) {
+        OUT_UD.store(ctx as usize, Ordering::SeqCst);
+    }
+
+    let marker = 0xCAFE_1234usize;
+    let ctx = marker as *mut std::ffi::c_void;
+    let config = make_config("/", "/home/blink", "", &["ffi-ud-host"], &[], 10_000, 5_000);
+    let cfg = CString::new(config).expect("cfg");
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    let handle =
+        unsafe { blink_bash_create(cfg.as_ptr(), Some(host_cb), Some(out_cb), ctx, &mut err) };
+    assert!(!handle.is_null(), "create failed");
+    if !err.is_null() {
+        unsafe { blink_bash_free_string(err) };
+    }
+
+    let script = "ffi-ud-host arg";
+    let mut exit_code: std::ffi::c_int = -1;
+    let mut exec_err: *mut std::ffi::c_char = ptr::null_mut();
+    let rc = unsafe {
+        blink_bash_execute(
+            handle,
+            script.as_ptr() as *const std::ffi::c_char,
+            script.len(),
+            &mut exit_code,
+            &mut exec_err,
+        )
+    };
+    assert_eq!(rc, 0, "execute error");
+    assert!(exec_err.is_null());
+    assert_eq!(exit_code, 0);
+    assert_eq!(HOST_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        HOST_UD.load(Ordering::SeqCst),
+        marker,
+        "host_cb must receive out_ctx as user_data"
+    );
+    assert_eq!(
+        OUT_UD.load(Ordering::SeqCst),
+        marker,
+        "out_cb must receive out_ctx as ctx"
+    );
+
+    unsafe { blink_bash_free(handle) };
+}
+
+#[test]
+fn ffi_exit_request_accessor_reports_executed_exit() {
+    let config = simple_config(10_000, 5_000);
+    let cfg = CString::new(config).expect("cfg");
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    let handle = unsafe { blink_bash_create(cfg.as_ptr(), None, None, ptr::null_mut(), &mut err) };
+    assert!(!handle.is_null(), "create failed");
+    if !err.is_null() {
+        unsafe { blink_bash_free_string(err) };
+    }
+
+    let run = |script: &str| -> (std::ffi::c_int, std::ffi::c_int, std::ffi::c_int) {
+        let mut exit_code: std::ffi::c_int = -1;
+        let mut exec_err: *mut std::ffi::c_char = ptr::null_mut();
+        let rc = unsafe {
+            blink_bash_execute(
+                handle,
+                script.as_ptr() as *const std::ffi::c_char,
+                script.len(),
+                &mut exit_code,
+                &mut exec_err,
+            )
+        };
+        if !exec_err.is_null() {
+            unsafe { blink_bash_free_string(exec_err) };
+        }
+        let exited = unsafe { blink_bash_last_exit_requested(handle) };
+        (rc, exit_code, exited)
+    };
+
+    assert_eq!(run("true || exit"), (0, 0, 0));
+    assert_eq!(run("false && exit"), (0, 1, 0));
+    assert_eq!(run("if true; then exit 4; fi"), (0, 4, 1));
+    assert_eq!(run("echo still-open"), (0, 0, 0));
+    assert_eq!(run("exit 9"), (0, 9, 1));
+
+    unsafe { blink_bash_free(handle) };
+}
+
+#[test]
+fn tmp_dir_is_mounted_roundtrip() {
+    let tmp = TempDir::new("tmp-mount");
+    let tmp_s = tmp.str();
+    let config = serde_json::json!({
+        "cwd": "/",
+        "home": "/home/blink",
+        "tmp": tmp_s,
+        "env": {},
+        "rc_path": "",
+        "host_commands": [],
+        "excluded_interactive": [],
+        "limits": {
+            "max_commands": 10_000,
+            "exec_timeout_ms": 5_000,
+        },
+    })
+    .to_string();
+    let mut h = Harness::new(&config, None);
+
+    let script = format!("echo tmp-hi > {tmp_s}/t; cat {tmp_s}/t");
+    let (res, out, err) = h.run(&script);
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "tmp-hi\n");
+    let host_file = tmp.path().join("t");
+    assert!(host_file.exists(), "host file in tmp was not created");
+    assert_eq!(
+        std::fs::read_to_string(host_file).expect("read"),
+        "tmp-hi\n"
+    );
+
+    let relative_config = serde_json::json!({
+        "cwd": "/",
+        "home": "/home/blink",
+        "tmp": "relative/tmp",
+        "env": {},
+        "rc_path": "",
+    })
+    .to_string();
+    match Shell::new(&relative_config, None, None) {
+        Err(ShellError::InvalidConfig(msg)) => {
+            assert!(msg.contains("tmp"), "error should name tmp: {msg:?}");
+        }
+        Err(other) => panic!("expected InvalidConfig, got {other:?}"),
+        Ok(_) => panic!("expected InvalidConfig for relative tmp, got Ok"),
+    }
+}
+
+#[test]
+fn exit_request_flag_distinguishes_executed_exit() {
+    let mut h = Harness::new(&simple_config(10_000, 5_000), None);
+
+    let (res, out, err) = h.run("true || exit; echo open");
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "open\n");
+    assert!(!h.shell.last_exit_requested());
+
+    let (res, out, err) = h.run("false && exit; echo open");
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "open\n");
+    assert!(!h.shell.last_exit_requested());
+
+    let (res, out, err) = h.run("(exit 3); echo sub=$?");
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "sub=3\n");
+    assert!(!h.shell.last_exit_requested());
+
+    let (res, out, err) = h.run("echo $(exit 5); echo after-subst");
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "\nafter-subst\n");
+    assert!(!h.shell.last_exit_requested());
+
+    let (res, out, err) = h.run("echo before; exit 7; echo after");
+    assert_eq!(res, Ok(7), "stderr: {err}");
+    assert_eq!(out, "before\n");
+    assert!(h.shell.last_exit_requested());
+
+    let (res, out, err) = h.run("if true; then exit 2; fi");
+    assert_eq!(res, Ok(2), "stderr: {err}");
+    assert!(out.is_empty() || out == "\n", "out: {out:?}");
+    assert!(h.shell.last_exit_requested());
+
+    let (res, out, err) = h.run("echo open-again");
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "open-again\n");
+    assert!(!h.shell.last_exit_requested());
+}
+
+#[test]
+fn parallel_host_builtins_both_run() {
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let active_cb = Arc::clone(&active);
+    let max_cb = Arc::clone(&max_active);
+    let host: HostFn = Arc::new(move |req| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        let now_active = active_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        max_cb.fetch_max(now_active, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        active_cb.fetch_sub(1, Ordering::SeqCst);
+        let line = format!("{}\n", req.name);
+        HostResponse {
+            handled: true,
+            stdout: line.into_bytes(),
+            stderr: Vec::new(),
+            exit_code: 0,
+        }
+    });
+    let config = make_config(
+        "/",
+        "/home/blink",
+        "",
+        &["host-a", "host-b"],
+        &[],
+        10_000,
+        5_000,
+    );
+    let mut h = Harness::new(&config, Some(host));
+
+    let (res, out, err) = h.run("host-a & host-b & wait; echo done");
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "bashkit background jobs should invoke host builtins concurrently; max_active={}",
+        max_active.load(Ordering::SeqCst)
+    );
+    assert!(out.contains("host-a\n"), "stdout: {out:?}");
+    assert!(out.contains("host-b\n"), "stdout: {out:?}");
+    assert!(out.contains("done\n"), "stdout: {out:?}");
 }

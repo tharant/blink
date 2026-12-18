@@ -80,64 +80,68 @@ static void BashCommandPrintUsage(FILE *out) {
           "\n"
           "Interactive shell features: pipelines, $(), subshells, redirections,\n"
           "functions, arrays, aliases and ~/.bashrc. Blink host commands not\n"
-          "implemented by bashkit (curl, python3, geo, ...) are bridged;\n"
-          "interactive commands (ssh, mosh) are not supported inside bash.\n"
+          "implemented by bashkit (curl, geo, ...) are bridged; interactive\n"
+          "commands (ssh, mosh, vim, telnet, scp, sftp, rlogin) are not\n"
+          "supported inside bash.\n"
           "v1 limits: one line per prompt (no multi-line continuation), no\n"
           "interactive stdin for read/cat, and no nested interactive bash.\n");
 }
 
 __attribute__ ((visibility("default")))
 int blink_bash_main(int argc, char *argv[]) {
-  FILE *out = BashCommandStdout();
-  FILE *err = BashCommandStderr();
-  TermDevice *device = BashCommandDevice();
+  @autoreleasepool {
+    FILE *out = BashCommandStdout();
+    FILE *err = BashCommandStderr();
+    TermDevice *device = BashCommandDevice();
 
-  if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
-    const char *version = blink_bash_version();
-    fprintf(out, "%s\n", version ? version : "bashkit");
-    return 0;
-  }
+    if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
+      const char *version = blink_bash_version();
+      fprintf(out, "%s\n", version ? version : "bashkit");
+      fprintf(out, "bash-compatible shell: bashkit builtins, Blink host-command bridge, home/tmp mounts\n");
+      return 0;
+    }
 
-  if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-    const char *version = blink_bash_version();
-    fprintf(out, "%s\n\n", version ? version : "bashkit");
-    BashCommandPrintUsage(out);
-    return 0;
-  }
+    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+      const char *version = blink_bash_version();
+      fprintf(out, "%s\n\n", version ? version : "bashkit");
+      BashCommandPrintUsage(out);
+      return 0;
+    }
 
-  if (argc >= 2 && strcmp(argv[1], "-c") == 0) {
-    if (argc < 3) {
-      fprintf(err, "bash: -c requires a command argument\n");
+    if (argc >= 2 && strcmp(argv[1], "-c") == 0) {
+      if (argc < 3) {
+        fprintf(err, "bash: -c requires a command argument\n");
+        BashCommandPrintUsage(err);
+        return 2;
+      }
+      NSString *script = [NSString stringWithUTF8String:argv[2]] ?: @"";
+      NSArray<NSString *> *arguments = BashCommandArguments(argc, argv, 3);
+      BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device
+                                                                            interactive:NO];
+      return [controller runScript:script arguments:arguments];
+    }
+
+    if (argc >= 2 && argv[1][0] != '-') {
+      NSString *path = [NSString stringWithUTF8String:argv[1]] ?: @"";
+      NSArray<NSString *> *arguments = BashCommandArguments(argc, argv, 2);
+      BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device
+                                                                            interactive:NO];
+      return [controller runScriptFile:path arguments:arguments];
+    }
+
+    if (argc >= 2) {
+      fprintf(err, "bash: %s: unknown option\n", argv[1]);
       BashCommandPrintUsage(err);
       return 2;
     }
-    NSString *script = [NSString stringWithUTF8String:argv[2]] ?: @"";
-    NSArray<NSString *> *arguments = BashCommandArguments(argc, argv, 3);
-    BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device
-                                                                          interactive:NO];
-    return [controller runScript:script arguments:arguments];
-  }
 
-  if (argc >= 2 && argv[1][0] != '-') {
-    NSString *path = [NSString stringWithUTF8String:argv[1]] ?: @"";
-    NSArray<NSString *> *arguments = BashCommandArguments(argc, argv, 2);
-    BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device
-                                                                          interactive:NO];
-    return [controller runScriptFile:path arguments:arguments];
-  }
+    if (!device) {
+      fprintf(err, "bash: interactive shell requires a session device\n");
+      return 1;
+    }
 
-  if (argc >= 2) {
-    fprintf(err, "bash: %s: unknown option\n", argv[1]);
-    BashCommandPrintUsage(err);
-    return 2;
+    BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device];
+    [controller runInteractive];
+    return controller.startupFailed ? 1 : 0;
   }
-
-  if (!device) {
-    fprintf(err, "bash: interactive shell requires a session device\n");
-    return 1;
-  }
-
-  BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device];
-  [controller runInteractive];
-  return controller.startupFailed ? 1 : 0;
 }

@@ -85,14 +85,9 @@ struct CHost {
 unsafe impl Send for CHost {}
 unsafe impl Sync for CHost {}
 
-fn make_host_fn(cb: blink_bash_host_cb) -> Option<HostFn> {
+fn make_host_fn(cb: blink_bash_host_cb, user_data: *mut c_void) -> Option<HostFn> {
     let cb = cb?;
-    let host = Arc::new(CHost {
-        cb,
-        // The pinned create ABI has no host user_data parameter; host callbacks
-        // receive NULL.
-        user_data: ptr::null_mut(),
-    });
+    let host = Arc::new(CHost { cb, user_data });
     Some(Arc::new(move |req: &HostRequest| call_host_cb(&host, req)))
 }
 
@@ -253,7 +248,9 @@ pub unsafe extern "C" fn blink_bash_create(
             }
         };
 
-        let host = make_host_fn(host_cb);
+        // out_ctx is overloaded: the output callback receives it as its ctx and
+        // the host callback receives the same pointer as user_data.
+        let host = make_host_fn(host_cb, out_ctx);
         let out = make_out_fn(out_cb, out_ctx);
         let shell = match Shell::new(config, host, out) {
             Ok(shell) => shell,
@@ -346,6 +343,22 @@ pub unsafe extern "C" fn blink_bash_execute(
             1
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn blink_bash_last_exit_requested(h: *mut blink_bash) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return 0;
+        }
+        let handle = unsafe { &*(h as *const BlinkBash) };
+        let shell = match handle.shell.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        c_int::from(shell.last_exit_requested())
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

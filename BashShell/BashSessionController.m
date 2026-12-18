@@ -59,13 +59,12 @@ typedef NS_ENUM(NSInteger, BashLineResult) {
 - (void)relinquishHandle;
 - (void)beginListener;
 - (void)endListener;
-- (int)executeScript:(NSString *)script;
+- (int)executeScript:(NSString *)script exitRequested:(BOOL *)outExitRequested;
 - (nullable NSString *)captureCommand:(NSString *)command;
 - (NSString *)displayCwdForCwd:(NSString *)cwd;
 - (NSString *)expandPrompt:(NSString *)ps1 cwd:(nullable NSString *)cwd;
 - (void)loadInitialPromptSettings;
 - (NSString *)currentPrompt;
-- (BOOL)isExitCommand:(NSString *)line;
 - (BOOL)deviceInputHungUp;
 - (BashLineResult)waitForLineWithPrompt:(NSString *)prompt line:(NSString * _Nullable * _Nullable)outLine;
 @end
@@ -291,12 +290,16 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 
 #pragma mark - Execution
 
-- (int)executeScript:(NSString *)script {
+- (int)executeScript:(NSString *)script exitRequested:(BOOL *)outExitRequested {
   blink_bash *handle = [self acquireHandle];
   if (!handle) {
+    if (outExitRequested) {
+      *outExitRequested = NO;
+    }
     return 1;
   }
   NSString *body = script ?: @"";
+  const char *utf8 = body.UTF8String ?: "";
   int exitCode = 0;
   char *error = NULL;
   [_bridge beginExecute];
@@ -304,11 +307,8 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
     _executing = YES;
   }
   [BashHostBridge setActiveBridge:_bridge];
-  int rc = blink_bash_execute(handle,
-                              body.UTF8String,
-                              strlen(body.UTF8String),
-                              &exitCode,
-                              &error);
+  int rc = blink_bash_execute(handle, utf8, strlen(utf8), &exitCode, &error);
+  BOOL exitRequested = blink_bash_last_exit_requested(handle) != 0;
   [BashHostBridge setActiveBridge:nil];
   @synchronized(self) {
     _executing = NO;
@@ -327,11 +327,12 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
       [self writeErrorString:@"blink-bash: execution failed"];
     }
     blink_bash_free_string(error);
-  } else if (rc != 0 && exitCode == 0) {
-    exitCode = 1;
   }
   if (rc != 0 && exitCode == 0) {
     exitCode = 1;
+  }
+  if (outExitRequested) {
+    *outExitRequested = exitRequested;
   }
   return exitCode;
 }
@@ -345,15 +346,12 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   _capturedOutput = [NSMutableData data];
   int exitCode = 0;
   char *error = NULL;
+  const char *utf8 = command.UTF8String ?: "";
   @synchronized(self) {
     _executing = YES;
   }
   [BashHostBridge setActiveBridge:_bridge];
-  int rc = blink_bash_execute(handle,
-                              command.UTF8String,
-                              strlen(command.UTF8String),
-                              &exitCode,
-                              &error);
+  int rc = blink_bash_execute(handle, utf8, strlen(utf8), &exitCode, &error);
   [BashHostBridge setActiveBridge:nil];
   @synchronized(self) {
     _executing = NO;
@@ -512,23 +510,6 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 
 #pragma mark - Interactive loop
 
-- (BOOL)isExitCommand:(NSString *)line {
-  NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-  if ([trimmed isEqualToString:@"exit"]) {
-    return YES;
-  }
-  NSError *error = nil;
-  NSRegularExpression *expression = [NSRegularExpression regularExpressionWithPattern:@"(^|[;&|]\\s*)exit(\\s+[0-9]+)?\\s*;?\\s*$"
-                                                                            options:0
-                                                                              error:&error];
-  if (!expression) {
-    return NO;
-  }
-  return [expression firstMatchInString:trimmed
-                                options:0
-                                  range:NSMakeRange(0, trimmed.length)] != nil;
-}
-
 - (BOOL)deviceInputHungUp {
   TermDevice *device = self.device;
   if (!device) {
@@ -651,33 +632,36 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   [self beginListener];
   _running = YES;
   while (_running) {
-    BOOL terminated = NO;
-    @synchronized(self) {
-      terminated = _terminated;
+    BOOL shouldExit = NO;
+    @autoreleasepool {
+      BOOL terminated = NO;
+      @synchronized(self) {
+        terminated = _terminated;
+      }
+      if (terminated || [self deviceInputHungUp]) {
+        shouldExit = YES;
+      } else {
+        NSString *prompt = [self currentPrompt];
+        @synchronized(self) {
+          terminated = _terminated;
+        }
+        if (terminated) {
+          shouldExit = YES;
+        } else {
+          NSString *line = nil;
+          BashLineResult result = [self waitForLineWithPrompt:prompt line:&line];
+          if (result == BashLineResultEOF) {
+            shouldExit = YES;
+          } else if (result == BashLineResultLine && line.length > 0) {
+            BOOL exitRequested = NO;
+            (void)[self executeScript:line exitRequested:&exitRequested];
+            if (exitRequested) {
+              shouldExit = YES;
+            }
+          }
+        }
+      }
     }
-    if (terminated || [self deviceInputHungUp]) {
-      break;
-    }
-    NSString *prompt = [self currentPrompt];
-    @synchronized(self) {
-      terminated = _terminated;
-    }
-    if (terminated) {
-      break;
-    }
-    NSString *line = nil;
-    BashLineResult result = [self waitForLineWithPrompt:prompt line:&line];
-    if (result == BashLineResultEOF) {
-      break;
-    }
-    if (result == BashLineResultInterrupted) {
-      continue;
-    }
-    if (line.length == 0) {
-      continue;
-    }
-    BOOL shouldExit = [self isExitCommand:line];
-    (void)[self executeScript:line];
     if (shouldExit) {
       break;
     }
@@ -727,14 +711,22 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
     return 1;
   }
   [self beginListener];
-  int exitCode = [self executeScript:body];
+  int exitCode = [self executeScript:body exitRequested:NULL];
   [self endListener];
   [self cleanupHandle];
   return exitCode;
 }
 
 - (int)runScriptFile:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
-  NSString *expandedPath = [path stringByExpandingTildeInPath];
+  // Expand leading ~/ against Blink's filesystem home (not the app sandbox
+  // NSHomeDirectory) so `bash ~/script.sh` sees the same home as the shell.
+  NSString *home = [BlinkPaths homePath] ?: NSHomeDirectory();
+  NSString *expandedPath = path;
+  if ([path isEqualToString:@"~"]) {
+    expandedPath = home;
+  } else if ([path hasPrefix:@"~/"]) {
+    expandedPath = [home stringByAppendingPathComponent:[path substringFromIndex:2]];
+  }
   NSError *error = nil;
   NSData *data = [NSData dataWithContentsOfFile:expandedPath options:0 error:&error];
   if (!data) {

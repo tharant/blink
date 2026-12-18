@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bashkit::hooks::{ExitEvent, HookAction};
 use bashkit::{
     Bash, BuiltinRegistry, ExecutionLimits, ExecutionProfile, ExecutionProfileName, OutputCallback,
     StreamData,
@@ -17,7 +18,8 @@ use tokio::sync::Notify;
 
 pub use ffi::{
     blink_bash, blink_bash_cancel, blink_bash_create, blink_bash_execute, blink_bash_free,
-    blink_bash_free_string, blink_bash_host_cb, blink_bash_out_cb, blink_bash_version,
+    blink_bash_free_string, blink_bash_host_cb, blink_bash_last_exit_requested, blink_bash_out_cb,
+    blink_bash_version,
 };
 
 use config::Config;
@@ -190,6 +192,7 @@ pub struct Shell {
     timeout: Duration,
     out: Option<OutFn>,
     host_tasks: Arc<HostTasks>,
+    exit_requested: Arc<AtomicBool>,
 }
 
 impl Drop for Shell {
@@ -286,6 +289,20 @@ impl Shell {
                 }
             }
         }
+        if !cfg.tmp.is_empty() {
+            let tmp_host = PathBuf::from(&cfg.tmp);
+            let tmp_covered = mounts
+                .iter()
+                .any(|(host, _, _)| tmp_host == *host || tmp_host.starts_with(host));
+            if !tmp_covered {
+                if let Some(host_dir) = mount_host_dir(&tmp_host) {
+                    mounts.push((host_dir.clone(), PathBuf::from(&cfg.tmp), false));
+                    if !allowed.contains(&host_dir) {
+                        allowed.push(host_dir);
+                    }
+                }
+            }
+        }
 
         let mut rc_text: Option<(String, String)> = None;
         if let Some(rc_path) = rc_host.as_ref() {
@@ -335,12 +352,18 @@ impl Shell {
             }
         }
 
+        let exit_requested = Arc::new(AtomicBool::new(false));
+        let exit_flag = Arc::clone(&exit_requested);
         let mut builder = Bash::builder()
             .profile(ExecutionProfile::named(ExecutionProfileName::Interactive))
             .username("blink")
             .hostname("blink")
             .cwd(&cfg.cwd)
             .limits(limits)
+            .on_exit(Box::new(move |event: ExitEvent| {
+                exit_flag.store(true, Ordering::SeqCst);
+                HookAction::Continue(event)
+            }))
             .builtin_registry(registry);
         for (key, value) in &cfg.env {
             builder = builder.env(key.clone(), value.clone());
@@ -380,6 +403,7 @@ impl Shell {
             timeout: Duration::from_millis(timeout_ms),
             out,
             host_tasks,
+            exit_requested,
         };
 
         // bashkit's shopt expand_aliases defaults off; interactive bash turns
@@ -414,13 +438,14 @@ impl Shell {
             .map_err(|e| ShellError::InvalidInput(format!("script is not valid UTF-8: {e}")))?;
 
         let my_epoch = self.cancel.reset_for_execute();
+        self.exit_requested.store(false, Ordering::SeqCst);
         let cancel = self.cancel.clone();
         let out = self.out.clone();
         let timeout = self.timeout;
         let rt = &self.rt;
         let bash = &mut self.bash;
 
-        rt.block_on(async move {
+        let result = rt.block_on(async move {
             enum Outcome {
                 Done(bashkit::Result<bashkit::ExecResult>),
                 Cancelled,
@@ -472,7 +497,20 @@ impl Shell {
                 Outcome::Cancelled => Err(ShellError::Cancelled),
                 Outcome::Timeout => Err(ShellError::Timeout),
             }
-        })
+        });
+        if !matches!(&result, Ok(_)) {
+            // A cancelled/timed-out/failed execute did not exit the shell.
+            self.exit_requested.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Whether the last completed `execute` took the shell `exit` control
+    /// flow (e.g. `exit`, `exit N`, or a compound `if ...; then exit; fi`).
+    /// Non-executed `exit` words (`true || exit`, `false && exit`) do not set
+    /// this flag; exits consumed by a subshell or pipeline stage do not either.
+    pub fn last_exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
     }
 
     pub fn cancel(&self) {

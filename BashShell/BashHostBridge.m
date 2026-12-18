@@ -137,12 +137,17 @@ static NSSet<NSString *> *BashCoreUtilityDenylist(void) {
   return denylist;
 }
 
-/// Commands that need a live terminal; they are never host-bridge callables.
-static NSSet<NSString *> *BashExcludedCommands(void) {
+/// Commands that need a live terminal; they are never host-bridge callables
+/// and are registered as rejected interactive builtins in the shim. Single
+/// shared source for host_commands removal, config excluded_interactive, and
+/// the bridge-side rejection guard.
+static NSSet<NSString *> *BashInteractiveExcludedCommands(void) {
   static NSSet<NSString *> *excluded = nil;
   static dispatch_once_t onceToken;
   dispatch_once(&onceToken, ^{
-    excluded = [NSSet setWithArray:@[@"ssh", @"mosh", @"bash"]];
+    excluded = [NSSet setWithArray:@[
+      @"ssh", @"mosh", @"vim", @"telnet", @"rlogin", @"scp", @"sftp"
+    ]];
   });
   return excluded;
 }
@@ -163,8 +168,7 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
               outExitCode:(int *)outExitCode;
 - (void)prepareHostSession;
 - (BOOL)isCancelRequested;
-- (void)setActiveHostPid:(pid_t)pid;
-- (void)terminateIosPid:(pid_t)pid;
+- (BOOL)terminateIosPid:(pid_t)pid;
 - (int)performHostCallback:(void *)userData
                       name:(const char *)name
                       argv:(const char *const *)argv
@@ -182,6 +186,7 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
 
 @implementation BashHostBridge {
   NSCondition *_callbackCondition;
+  NSLock *_hostExecutionLock;
   NSUInteger _activeCallbackCount;
   BOOL _cancelRequested;
   pid_t _activeHostPid;
@@ -193,6 +198,7 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   if (self = [super init]) {
     _device = device;
     _callbackCondition = [[NSCondition alloc] init];
+    _hostExecutionLock = [[NSLock alloc] init];
     _activeCallbackCount = 0;
     _cancelRequested = NO;
     _activeHostPid = 0;
@@ -204,6 +210,11 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
 }
 
 - (void)dealloc {
+  // The per-bridge ios_system session record (_hostSessionKey) is
+  // intentionally retained: ios_closeSession() clears the calling thread's
+  // TLS currentSession unconditionally (and does not free the record), which
+  // would clobber the session of whatever thread tears the bridge down. The
+  // record is small and bounded by the number of bash shells created.
   if (_hostSessionKey) {
     free(_hostSessionKey);
     _hostSessionKey = NULL;
@@ -268,7 +279,10 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
     }
   }
   [commands minusSet:BashCoreUtilityDenylist()];
-  [commands minusSet:BashExcludedCommands()];
+  [commands minusSet:BashInteractiveExcludedCommands()];
+  // `bash` stays out of host_commands (bashkit owns its virtual `bash -c` /
+  // script builtin) but is NOT in the interactive rejection list.
+  [commands removeObject:@"bash"];
   return [[commands allObjects] sortedArrayUsingSelector:@selector(compare:)];
 }
 
@@ -336,13 +350,26 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
     }
   }
 
+  NSString *tmpDir = [NSTemporaryDirectory() stringByStandardizingPath] ?: @"";
+  if (tmpDir.length > 0) {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    [fileManager createDirectoryAtPath:tmpDir
+           withIntermediateDirectories:YES
+                            attributes:nil
+                                 error:nil];
+    tmpDir = [tmpDir stringByResolvingSymlinksInPath] ?: tmpDir;
+  }
+  NSArray<NSString *> *excludedInteractive =
+    [[BashInteractiveExcludedCommands() allObjects] sortedArrayUsingSelector:@selector(compare:)];
+
   NSDictionary *config = @{
     @"cwd": home,
     @"home": home,
+    @"tmp": tmpDir,
     @"env": env,
     @"rc_path": rcPath,
     @"host_commands": [self hostCommands],
-    @"excluded_interactive": @[@"ssh", @"mosh"],
+    @"excluded_interactive": excludedInteractive,
     @"limits": @{
       @"max_commands": @(100000),
       @"exec_timeout_ms": @(interactive ? 3600000 : 15000),
@@ -376,12 +403,6 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   [_callbackCondition unlock];
 }
 
-- (void)setActiveHostPid:(pid_t)pid {
-  [_callbackCondition lock];
-  _activeHostPid = pid;
-  [_callbackCondition unlock];
-}
-
 - (void)cancelActiveCommand {
   pid_t pid = 0;
   [_callbackCondition lock];
@@ -401,14 +422,26 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   [_callbackCondition unlock];
 }
 
-- (void)terminateIosPid:(pid_t)pid {
+- (BOOL)terminateIosPid:(pid_t)pid {
   if (pid <= 0) {
-    return;
+    return NO;
   }
-  pthread_t thread = ios_getThreadId(pid);
+  pthread_t thread = 0;
+  // Bounded retry across the ios_fork -> ios_system start window: the command
+  // thread stores its id in ios_storeThreadId() once it starts; until then
+  // ios_getThreadId() returns -1 ("not yet started").
+  for (int attempt = 0; attempt < 1000; attempt++) {
+    thread = ios_getThreadId(pid);
+    if ((intptr_t)thread > 0) {
+      break;
+    }
+    if ((intptr_t)thread == 0) {
+      return NO; // already finished
+    }
+    usleep(1000);
+  }
   if ((intptr_t)thread <= 0) {
-    // 0 = already finished; -1 = not started yet (the wait loop retries).
-    return;
+    return NO;
   }
   struct sigaction action;
   if (sigaction(SIGINT, NULL, &action) == 0 &&
@@ -419,6 +452,7 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   } else {
     pthread_cancel(thread);
   }
+  return YES;
 }
 
 - (void)prepareHostSession {
@@ -494,8 +528,9 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
                            commandName:commandName];
   }
 
+  // _activeHostPid is cleared by the callback that owns the pid in
+  // performHostCallback; clearing it here could clobber a concurrent callback.
   [_callbackCondition lock];
-  _activeHostPid = 0;
   _activeCallbackCount -= 1;
   [_callbackCondition broadcast];
   [_callbackCondition unlock];
@@ -522,7 +557,7 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   NSData *errData = empty;
   int exitCode = 1;
 
-  if ([commandName isEqualToString:@"ssh"] || [commandName isEqualToString:@"mosh"]) {
+  if ([BashInteractiveExcludedCommands() containsObject:commandName]) {
     NSString *message = [NSString stringWithFormat:
       @"%@: interactive command not supported inside bash; run it from blink> or a host tab\n",
       commandName];
@@ -607,6 +642,12 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
     }
   }
 
+  // Serialize the ios_system bracket per bridge: bashkit can invoke host
+  // builtins concurrently (e.g. `host-a & host-b &`), but ios_system's active
+  // session/pid bookkeeping is per bridge. cancelActiveCommand never takes
+  // this lock, so cancellation stays responsive.
+  [_hostExecutionLock lock];
+
   // Save the caller's thread-local streams/context; on a shim blocking task
   // thread they are NULL and the host session below supplies the MCP context.
   FILE *savedIn = thread_stdin;
@@ -632,33 +673,37 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
     ios_settty(tty);
   }
 
-  BOOL cancelled = [self isCancelRequested];
+  BOOL cancelled = NO;
   pid_t pid = 0;
+  BOOL forked = NO;
   int rc = 0;
+
+  // Critical section: cancellation check, ios_fork() and active-pid
+  // registration are atomic with respect to cancelActiveCommand. Once
+  // ios_fork() has locked ios_system's pid_mtx we MUST enter ios_system so
+  // the spawned command thread runs ios_storeThreadId() and unlocks it;
+  // never leave a forked pid unstarted.
+  [_callbackCondition lock];
+  cancelled = _cancelRequested;
   if (!cancelled) {
     pid = ios_fork();
-    [self setActiveHostPid:pid];
-    cancelled = [self isCancelRequested];
-    if (cancelled) {
-      ios_releaseThreadId(pid);
-      pid = 0;
-    }
+    _activeHostPid = pid;
+    forked = YES;
   }
-  if (!cancelled) {
+  [_callbackCondition unlock];
+
+  if (!forked) {
+    exitCode = 130;
+  } else {
     rc = ios_system(commandLine.UTF8String);
-    cancelled = [self isCancelRequested];
-    if (cancelled) {
-      [self terminateIosPid:pid];
-    }
-    BOOL cancelSent = cancelled;
+    BOOL cancelSent = NO;
     for (;;) {
       pthread_t thread = ios_getThreadId(pid);
       if ((intptr_t)thread == 0) {
         break;
       }
       if (!cancelSent && [self isCancelRequested]) {
-        if ((intptr_t)thread > 0) {
-          [self terminateIosPid:pid];
+        if ((intptr_t)thread > 0 && [self terminateIosPid:pid]) {
           cancelSent = YES;
         }
       }
@@ -673,8 +718,11 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
       exitCode = rc;
     }
     ios_releaseThreadId(pid);
-  } else {
-    exitCode = 130;
+    [_callbackCondition lock];
+    if (_activeHostPid == pid) {
+      _activeHostPid = 0;
+    }
+    [_callbackCondition unlock];
   }
 
   fflush(outFile);
@@ -729,6 +777,7 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   BashAssignBuffer(outStdout, outStdoutLen, outData);
   BashAssignBuffer(outStderr, outStderrLen, errData);
   if (outExitCode) *outExitCode = cancelled ? 130 : exitCode;
+  [_hostExecutionLock unlock];
   return 0;
 }
 
@@ -742,33 +791,37 @@ int BashHostBridgeCallback(void * _Nullable user_data,
                            char **out_stdout, size_t *out_stdout_len,
                            char **out_stderr, size_t *out_stderr_len,
                            int *out_exit_code) {
-  BashHostBridge *bridge = [BashHostBridge activeBridge];
-  if (user_data) {
-    id object = (__bridge id)user_data;
-    if ([object isKindOfClass:[BashSessionController class]]) {
-      BashHostBridge *controllerBridge = [(BashSessionController *)object hostBridge];
-      if (controllerBridge) {
-        bridge = controllerBridge;
+  int result = 0;
+  @autoreleasepool {
+    BashHostBridge *bridge = nil;
+    if (user_data) {
+      id object = (__bridge id)user_data;
+      if ([object isKindOfClass:[BashSessionController class]]) {
+        bridge = [(BashSessionController *)object hostBridge];
       }
     }
+    if (!bridge) {
+      bridge = [BashHostBridge activeBridge];
+    }
+    if (!bridge) {
+      NSData *message = [@"blink-bash: host bridge is not active\n" dataUsingEncoding:NSUTF8StringEncoding];
+      BashAssignBuffer(out_stdout, out_stdout_len, [NSData data]);
+      BashAssignBuffer(out_stderr, out_stderr_len, message);
+      if (out_exit_code) *out_exit_code = 1;
+    } else {
+      result = [bridge handleHostCallback:user_data
+                                     name:name
+                                     argv:argv
+                                     argc:argc
+                               stdinBytes:stdin_bytes
+                                 stdinLen:stdin_len
+                                      cwd:cwd
+                                outStdout:out_stdout
+                             outStdoutLen:out_stdout_len
+                                outStderr:out_stderr
+                             outStderrLen:out_stderr_len
+                              outExitCode:out_exit_code];
+    }
   }
-  if (!bridge) {
-    NSData *message = [@"blink-bash: host bridge is not active\n" dataUsingEncoding:NSUTF8StringEncoding];
-    BashAssignBuffer(out_stdout, out_stdout_len, [NSData data]);
-    BashAssignBuffer(out_stderr, out_stderr_len, message);
-    if (out_exit_code) *out_exit_code = 1;
-    return 0;
-  }
-  return [bridge handleHostCallback:user_data
-                               name:name
-                               argv:argv
-                               argc:argc
-                         stdinBytes:stdin_bytes
-                           stdinLen:stdin_len
-                                cwd:cwd
-                          outStdout:out_stdout
-                       outStdoutLen:out_stdout_len
-                          outStderr:out_stderr
-                       outStderrLen:out_stderr_len
-                        outExitCode:out_exit_code];
+  return result;
 }

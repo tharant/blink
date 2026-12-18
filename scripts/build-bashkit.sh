@@ -45,8 +45,8 @@ for target in "$DEVICE_TARGET" "${SIM_TARGETS[@]}"; do
 done
 
 for target in "$DEVICE_TARGET" "${SIM_TARGETS[@]}"; do
-  echo "==> cargo build --release --target $target"
-  cargo build --release --target "$target" --manifest-path "$MANIFEST"
+  echo "==> cargo build --release --locked --target $target"
+  cargo build --release --locked --target "$target" --manifest-path "$MANIFEST"
 done
 
 DEVICE_LIB="$TARGET_DIR/$DEVICE_TARGET/release/libblink_bashkit.a"
