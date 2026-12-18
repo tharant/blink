@@ -55,6 +55,8 @@ typedef NS_ENUM(NSInteger, BashLineResult) {
                    extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
                        errorMessage:(NSString * _Nullable * _Nullable)errorMessage;
 - (void)cleanupHandle;
+- (nullable blink_bash *)acquireHandle;
+- (void)relinquishHandle;
 - (void)beginListener;
 - (void)endListener;
 - (int)executeScript:(NSString *)script;
@@ -82,6 +84,9 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 
 @implementation BashSessionController {
   blink_bash *_handle;
+  NSCondition *_handleCondition;
+  NSUInteger _handleUseCount;
+  BOOL _handleClosing;
   BashHostBridge *_bridge;
   id<TermDeviceReadlineListener> _previousListener;
   BOOL _interactive;
@@ -112,6 +117,9 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
     _device = device;
     _interactive = interactive;
     _bridge = [[BashHostBridge alloc] initWithDevice:device];
+    _handleCondition = [[NSCondition alloc] init];
+    _handleUseCount = 0;
+    _handleClosing = NO;
   }
   return self;
 }
@@ -169,10 +177,35 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 
 #pragma mark - Handle lifecycle
 
+- (blink_bash *)acquireHandle {
+  [_handleCondition lock];
+  blink_bash *handle = nil;
+  if (_handle && !_handleClosing) {
+    handle = _handle;
+    _handleUseCount += 1;
+  }
+  [_handleCondition unlock];
+  return handle;
+}
+
+- (void)relinquishHandle {
+  [_handleCondition lock];
+  if (_handleUseCount > 0) {
+    _handleUseCount -= 1;
+  }
+  if (_handleUseCount == 0) {
+    [_handleCondition broadcast];
+  }
+  [_handleCondition unlock];
+}
+
 - (BOOL)ensureHandleWithInteractive:(BOOL)interactive
                    extraEnvironment:(NSDictionary<NSString *, NSString *> *)extraEnvironment
                        errorMessage:(NSString **)errorMessage {
-  if (_handle) {
+  [_handleCondition lock];
+  BOOL hasHandle = (_handle != NULL && !_handleClosing);
+  [_handleCondition unlock];
+  if (hasHandle) {
     return YES;
   }
   [_bridge captureCurrentContext];
@@ -202,17 +235,27 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
     }
     return NO;
   }
+  [_handleCondition lock];
   _handle = handle;
+  _handleClosing = NO;
+  _handleUseCount = 0;
+  [_handleCondition unlock];
   return YES;
 }
 
 - (void)cleanupHandle {
   BashHostBridge *bridge = _bridge;
   blink_bash *handle = NULL;
-  @synchronized(self) {
-    handle = _handle;
-    _handle = NULL;
+  [_handleCondition lock];
+  handle = _handle;
+  _handle = NULL;
+  _handleClosing = YES;
+  // Wait for any concurrent execute/cancel holder to leave the shim before
+  // reclaiming the handle; new holders are refused while closing.
+  while (_handleUseCount > 0) {
+    [_handleCondition wait];
   }
+  [_handleCondition unlock];
   if (handle) {
     blink_bash_cancel(handle);
   }
@@ -249,7 +292,8 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 #pragma mark - Execution
 
 - (int)executeScript:(NSString *)script {
-  if (!_handle) {
+  blink_bash *handle = [self acquireHandle];
+  if (!handle) {
     return 1;
   }
   NSString *body = script ?: @"";
@@ -260,7 +304,7 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
     _executing = YES;
   }
   [BashHostBridge setActiveBridge:_bridge];
-  int rc = blink_bash_execute(_handle,
+  int rc = blink_bash_execute(handle,
                               body.UTF8String,
                               strlen(body.UTF8String),
                               &exitCode,
@@ -271,9 +315,10 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   }
   if (rc != 0 || error) {
     // A cancel/timeout may have abandoned an in-flight blocking host callback.
-    blink_bash_cancel(_handle);
+    blink_bash_cancel(handle);
     [_bridge cancelActiveCommand];
   }
+  [self relinquishHandle];
   if (error) {
     NSString *message = [NSString stringWithUTF8String:error];
     if (message.length > 0) {
@@ -292,7 +337,8 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 }
 
 - (NSString *)captureCommand:(NSString *)command {
-  if (!_handle) {
+  blink_bash *handle = [self acquireHandle];
+  if (!handle) {
     return nil;
   }
   _capturingOutput = YES;
@@ -303,7 +349,7 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
     _executing = YES;
   }
   [BashHostBridge setActiveBridge:_bridge];
-  int rc = blink_bash_execute(_handle,
+  int rc = blink_bash_execute(handle,
                               command.UTF8String,
                               strlen(command.UTF8String),
                               &exitCode,
@@ -312,6 +358,7 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   @synchronized(self) {
     _executing = NO;
   }
+  [self relinquishHandle];
   _capturingOutput = NO;
   if (error) {
     blink_bash_free_string(error);
@@ -645,15 +692,15 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 }
 
 - (void)terminate {
-  blink_bash *handle = NULL;
   dispatch_semaphore_t sema = nil;
   @synchronized(self) {
     _terminated = YES;
-    handle = _handle;
     sema = _lineSema;
   }
+  blink_bash *handle = [self acquireHandle];
   if (handle) {
     blink_bash_cancel(handle);
+    [self relinquishHandle];
   }
   [_bridge cancelActiveCommand];
   if (sema) {
@@ -724,14 +771,14 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 - (void)handleControl:(NSString *)control {
   if ([control isEqualToString:@"\x03"]) {
     BOOL executing = NO;
-    blink_bash *handle = NULL;
     @synchronized(self) {
       executing = _executing;
-      handle = _handle;
     }
     if (executing) {
+      blink_bash *handle = [self acquireHandle];
       if (handle) {
         blink_bash_cancel(handle);
+        [self relinquishHandle];
       }
       [_bridge cancelActiveCommand];
     } else {
