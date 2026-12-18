@@ -268,10 +268,11 @@ fn excluded_interactive_never_hits_host_cb() {
     let mut h = Harness::new(&config, Some(host));
 
     let (res, _out, err) = h.run("ssh host");
-    match res {
-        Ok(code) => assert_ne!(code, 0, "ssh must fail"),
-        Err(_) => {}
-    }
+    assert_eq!(res, Ok(126), "ssh must fail with exit 126");
+    assert!(
+        err.starts_with("ssh: "),
+        "stderr must start with `<name>: `: {err:?}"
+    );
     assert!(
         err.contains("interactive command not supported"),
         "stderr: {err:?}"
@@ -284,7 +285,11 @@ fn cancel_returns_within_one_second() {
     let config = simple_config(10_000, 15_000);
     let out = Arc::new(Mutex::new(OutLog::default()));
     let out_clone = Arc::clone(&out);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
     let sink: OutFn = Arc::new(move |stream, bytes| {
+        if stream == 1 && bytes.windows(7).any(|w| w == b"started") {
+            let _ = started_tx.send(());
+        }
         if let Ok(mut log) = out_clone.lock() {
             log.chunks.push((stream, bytes.to_vec()));
         }
@@ -295,12 +300,15 @@ fn cancel_returns_within_one_second() {
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let start = Instant::now();
-        let result = shell.execute("cd /tmp; export BLINK_CANCEL_TEST=kept; sleep 100");
+        let result =
+            shell.execute("cd /tmp; export BLINK_CANCEL_TEST=kept; echo started; sleep 100");
         let elapsed = start.elapsed();
         let _ = tx.send((shell, result, elapsed));
     });
 
-    std::thread::sleep(Duration::from_millis(200));
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("execute did not reach `echo started`");
     let cancel_at = Instant::now();
     cancel.cancel();
 
@@ -354,6 +362,10 @@ fn exec_timeout_bounds_runaway() {
         matches!(res, Err(ShellError::Timeout) | Err(ShellError::Cancelled)),
         "expected timeout/cancel error, got {res:?}"
     );
+
+    let (res, out, err) = h.run("echo alive");
+    assert_eq!(res, Ok(0), "shell unusable after timeout: stderr {err:?}");
+    assert_eq!(out, "alive\n");
 }
 
 #[test]
@@ -427,6 +439,7 @@ fn mount_realfs_roundtrip() {
 fn ffi_abi_roundtrip_and_host_callback() {
     static OUT: Mutex<Vec<(i32, Vec<u8>)>> = Mutex::new(Vec::new());
     static HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_NAME: Mutex<Option<String>> = Mutex::new(None);
 
     unsafe extern "C" fn host_cb(
         _user_data: *mut std::ffi::c_void,
@@ -442,12 +455,18 @@ fn ffi_abi_roundtrip_and_host_callback() {
         out_stderr_len: *mut usize,
         out_exit_code: *mut std::ffi::c_int,
     ) -> std::ffi::c_int {
-        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        assert_eq!(name, "ffi-host");
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned();
+        if let Ok(mut captured) = HOST_NAME.lock() {
+            *captured = Some(name);
+        }
         HOST_CALLS.fetch_add(1, Ordering::SeqCst);
         let payload = b"ffi-out\n";
         let buf = unsafe { libc::malloc(payload.len()) } as *mut std::ffi::c_char;
-        assert!(!buf.is_null());
+        if buf.is_null() {
+            return 1;
+        }
         unsafe {
             ptr::copy_nonoverlapping(
                 payload.as_ptr() as *const std::ffi::c_char,
@@ -514,6 +533,10 @@ fn ffi_abi_roundtrip_and_host_callback() {
     assert!(exec_err.is_null());
     assert_eq!(exit_code, 0);
     assert_eq!(HOST_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        HOST_NAME.lock().expect("host name").as_deref(),
+        Some("ffi-host")
+    );
 
     {
         let out = OUT.lock().expect("out");
@@ -549,4 +572,179 @@ fn ffi_abi_roundtrip_and_host_callback() {
     assert_ne!(rc, 0);
     assert!(!bad_err.is_null());
     unsafe { blink_bash_free_string(bad_err) };
+}
+
+#[test]
+fn cancel_abandons_slow_host_callback_without_leak() {
+    use std::sync::atomic::AtomicBool;
+
+    let started = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicBool::new(false));
+    let started_host = Arc::clone(&started);
+    let completed_host = Arc::clone(&completed);
+    let host: HostFn = Arc::new(move |_req| {
+        started_host.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(2));
+        completed_host.store(true, Ordering::SeqCst);
+        HostResponse {
+            handled: true,
+            stdout: b"late\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: 0,
+        }
+    });
+    let config = make_config("/", "/home/blink", "", &["slow-host"], &[], 10_000, 15_000);
+    let out = Arc::new(Mutex::new(OutLog::default()));
+    let out_clone = Arc::clone(&out);
+    let sink: OutFn = Arc::new(move |stream, bytes| {
+        if let Ok(mut log) = out_clone.lock() {
+            log.chunks.push((stream, bytes.to_vec()));
+        }
+    });
+    let mut shell = Shell::new(&config, Some(host), Some(sink)).expect("create");
+    let cancel = shell.cancel_handle();
+
+    let overall = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let result = shell.execute("slow-host");
+        let _ = tx.send((shell, result));
+    });
+
+    let wait_start = Instant::now();
+    while !started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started.load(Ordering::SeqCst),
+        "host callback did not start"
+    );
+
+    let cancel_at = Instant::now();
+    cancel.cancel();
+    let (slow_shell, result) = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("execute did not return within 1s of cancel");
+    assert!(
+        cancel_at.elapsed() <= Duration::from_secs(1),
+        "cancel took {:?}",
+        cancel_at.elapsed()
+    );
+    assert!(
+        matches!(result, Err(ShellError::Cancelled)),
+        "expected cancelled result, got {result:?}"
+    );
+    handle.join().expect("execute thread");
+    assert!(
+        !completed.load(Ordering::SeqCst),
+        "slow host callback finished before free"
+    );
+
+    // A fresh shell works while the abandoned callback is still sleeping.
+    let mut fresh = Harness::new(&simple_config(10_000, 5_000), None);
+    let (res, fresh_out, fresh_err) = fresh.run("echo ok");
+    assert_eq!(res, Ok(0), "fresh shell stderr: {fresh_err}");
+    assert_eq!(fresh_out, "ok\n");
+
+    let free_at = Instant::now();
+    drop(slow_shell);
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "free returned before the host callback completed"
+    );
+    assert!(
+        free_at.elapsed() >= Duration::from_millis(500),
+        "free did not wait for the slow callback (waited {:?})",
+        free_at.elapsed()
+    );
+    assert!(
+        overall.elapsed() < Duration::from_secs(5),
+        "test took {:?}",
+        overall.elapsed()
+    );
+    let _ = out;
+}
+
+#[test]
+fn timeout_abandons_slow_host_callback() {
+    use std::sync::atomic::AtomicBool;
+
+    let started = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicBool::new(false));
+    let started_host = Arc::clone(&started);
+    let completed_host = Arc::clone(&completed);
+    let host: HostFn = Arc::new(move |_req| {
+        started_host.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(2));
+        completed_host.store(true, Ordering::SeqCst);
+        HostResponse {
+            handled: true,
+            stdout: b"late\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: 0,
+        }
+    });
+    let config = make_config("/", "/home/blink", "", &["slow-host"], &[], 10_000, 300);
+    let mut shell = Shell::new(&config, Some(host), None).expect("create");
+
+    let overall = Instant::now();
+    let res = shell.execute("slow-host");
+    let elapsed = overall.elapsed();
+    assert!(
+        elapsed <= Duration::from_millis(1_500),
+        "timeout took {elapsed:?}"
+    );
+    assert!(
+        matches!(res, Err(ShellError::Timeout)),
+        "expected timeout error, got {res:?}"
+    );
+    assert!(
+        !completed.load(Ordering::SeqCst),
+        "slow callback finished before execute returned"
+    );
+
+    let free_at = Instant::now();
+    drop(shell);
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "free returned before the host callback completed"
+    );
+    assert!(
+        free_at.elapsed() >= Duration::from_millis(500),
+        "free did not wait for the slow callback (waited {:?})",
+        free_at.elapsed()
+    );
+    assert!(
+        overall.elapsed() < Duration::from_secs(5),
+        "test took {:?}",
+        overall.elapsed()
+    );
+}
+
+#[test]
+fn rc_outside_home_is_sourced_or_clearly_reported() {
+    let rc_dir = TempDir::new("rc-outside");
+    let rc = rc_dir.path().join("custom.bashrc");
+    std::fs::write(&rc, "BLINK_RC_OUTSIDE=loaded\n").expect("write rc");
+    let rc_s = rc.to_string_lossy().into_owned();
+    let config = make_config("/", "/home/blink", &rc_s, &[], &[], 10_000, 5_000);
+    let mut h = Harness::new(&config, None);
+    let (res, out, err) = h.run(r#"echo "${BLINK_RC_OUTSIDE:-missing}""#);
+    assert_eq!(res, Ok(0), "stderr: {err}");
+    assert_eq!(out, "loaded\n");
+
+    let missing = rc_dir.path().join("does-not-exist.bashrc");
+    let missing_s = missing.to_string_lossy().into_owned();
+    let bad_config = make_config("/", "/home/blink", &missing_s, &[], &[], 10_000, 5_000);
+    match Shell::new(&bad_config, None, None) {
+        Err(ShellError::InvalidConfig(msg)) => {
+            assert!(!msg.is_empty());
+            assert!(
+                msg.contains("rc_path") || msg.contains("rc"),
+                "error should name rc_path: {msg:?}"
+            );
+        }
+        Err(other) => panic!("expected InvalidConfig, got {other:?}"),
+        Ok(_) => panic!("expected InvalidConfig for missing rc_path, got Ok"),
+    }
 }

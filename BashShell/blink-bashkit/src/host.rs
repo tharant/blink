@@ -1,16 +1,19 @@
+use std::sync::Arc;
+
 use bashkit::{Builtin, BuiltinContext, ExecResult, StreamData, async_trait};
 
-use crate::{HostFn, HostRequest, HostResponse};
+use crate::{HostFn, HostRequest, HostResponse, HostTasks};
 
 /// Custom builtin that delegates a host command to the Blink callback.
 pub struct HostBuiltin {
     name: String,
     host: Option<HostFn>,
+    tasks: Arc<HostTasks>,
 }
 
 impl HostBuiltin {
-    pub fn new(name: String, host: Option<HostFn>) -> Self {
-        Self { name, host }
+    pub fn new(name: String, host: Option<HostFn>, tasks: Arc<HostTasks>) -> Self {
+        Self { name, host, tasks }
     }
 }
 
@@ -32,13 +35,32 @@ impl Builtin for HostBuiltin {
 
         let response = match &self.host {
             Some(callback) => {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&request)))
-                {
+                let callback = Arc::clone(callback);
+                let name = self.name.clone();
+                let task_guard = self.tasks.begin();
+                // Run the blocking host bridge off the current-thread runtime so
+                // cancel/timeout/deadline can still be polled while it runs.
+                let join = tokio::task::spawn_blocking(move || {
+                    let _task_guard = task_guard;
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        callback(&request)
+                    })) {
+                        Ok(response) => response,
+                        Err(_) => HostResponse {
+                            handled: false,
+                            stdout: Vec::new(),
+                            stderr: format!("{}: host callback panicked\n", name).into_bytes(),
+                            exit_code: 1,
+                        },
+                    }
+                });
+                match join.await {
                     Ok(response) => response,
-                    Err(_) => HostResponse {
+                    Err(e) => HostResponse {
                         handled: false,
                         stdout: Vec::new(),
-                        stderr: format!("{}: host callback panicked\n", self.name).into_bytes(),
+                        stderr: format!("{}: host callback task failed: {e}\n", self.name)
+                            .into_bytes(),
                         exit_code: 1,
                     },
                 }

@@ -26,4 +26,17 @@ const char *blink_bash_version(void);
 // returns: 0 success, nonzero error (out_err malloc'd, freed via blink_bash_free_string)
 void blink_bash_free_string(char *s);
 
+/*
+ * Host callback contract:
+ * - Host callbacks run off the execute thread. On blink_bash_cancel() or
+ *   exec_timeout_ms expiry the shim abandons an in-flight host callback so
+ *   execute can return promptly; Blink must kill its in-flight ios_system
+ *   host command when it observes cancel/timeout.
+ * - blink_bash_free() waits for any in-flight host callback to return before
+ *   tearing down handle state; the callback's user data/context must remain
+ *   valid until then.
+ * - host_cb out_stdout/out_stderr buffers must be malloc-allocated; the shim
+ *   frees them with libc free (including abandoned callback results).
+ */
+
 #endif // BLINK_BASHKIT_H

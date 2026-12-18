@@ -46,6 +46,9 @@ impl Config {
         if rc_path.contains('\0') {
             return Err("config field `rc_path` must not contain NUL".to_string());
         }
+        if !rc_path.is_empty() {
+            validate_abs_path("rc_path", &rc_path)?;
+        }
         let host_commands = optional_string_array(obj, "host_commands")?;
         let excluded_interactive = optional_string_array(obj, "excluded_interactive")?;
         let limits = optional_limits(obj)?;

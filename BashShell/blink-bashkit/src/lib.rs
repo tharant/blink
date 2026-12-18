@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use bashkit::{
@@ -119,12 +119,85 @@ impl CancelHandle {
     }
 }
 
+pub(crate) struct HostTasks {
+    pending: Mutex<usize>,
+    done: Condvar,
+}
+
+pub(crate) struct HostTaskGuard {
+    tracker: Arc<HostTasks>,
+}
+
+impl HostTasks {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(0),
+            done: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>) -> HostTaskGuard {
+        {
+            let mut pending = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *pending += 1;
+        }
+        HostTaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn wait_all(&self) {
+        let mut pending = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *pending > 0 {
+            pending = match self.done.wait(pending) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+}
+
+impl Drop for HostTaskGuard {
+    fn drop(&mut self) {
+        match self.tracker.pending.lock() {
+            Ok(mut pending) => {
+                *pending = pending.saturating_sub(1);
+                if *pending == 0 {
+                    self.tracker.done.notify_all();
+                }
+            }
+            Err(poisoned) => {
+                let mut pending = poisoned.into_inner();
+                *pending = pending.saturating_sub(1);
+                if *pending == 0 {
+                    self.tracker.done.notify_all();
+                }
+            }
+        }
+    }
+}
+
 pub struct Shell {
     rt: tokio::runtime::Runtime,
     bash: Bash,
     cancel: CancelHandle,
     timeout: Duration,
     out: Option<OutFn>,
+    host_tasks: Arc<HostTasks>,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // Wait for any abandoned/blocking host callback before the host context
+        // and runtime are torn down (blink_bash_free documents this contract).
+        self.host_tasks.wait_all();
+    }
 }
 
 impl Shell {
@@ -139,6 +212,26 @@ impl Shell {
             .build()
             .map_err(|e| ShellError::Execution(format!("failed to build runtime: {e}")))?;
 
+        let rc_host: Option<PathBuf> = if cfg.rc_path.is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(&cfg.rc_path);
+            let metadata = std::fs::metadata(&path).map_err(|e| {
+                ShellError::InvalidConfig(format!(
+                    "rc_path is not accessible ({}): {e}",
+                    cfg.rc_path
+                ))
+            })?;
+            if !metadata.is_file() {
+                return Err(ShellError::InvalidConfig(format!(
+                    "rc_path is not a regular file: {}",
+                    cfg.rc_path
+                )));
+            }
+            Some(path)
+        };
+
+        let host_tasks = HostTasks::new();
         let excluded: BTreeSet<&str> = cfg
             .excluded_interactive
             .iter()
@@ -151,7 +244,11 @@ impl Shell {
             }
             registry.insert(
                 name.clone(),
-                Arc::new(HostBuiltin::new(name.clone(), host.clone())),
+                Arc::new(HostBuiltin::new(
+                    name.clone(),
+                    host.clone(),
+                    Arc::clone(&host_tasks),
+                )),
             );
         }
         for name in &cfg.excluded_interactive {
@@ -166,6 +263,78 @@ impl Shell {
             .max_commands(cfg.limits.max_commands)
             .timeout(Duration::from_millis(timeout_ms));
 
+        // Plan real-fs mounts: home, cwd, and the rc file's parent directory
+        // when the rc lives outside home/cwd. Each host directory is mounted at
+        // the same absolute VFS path and allowlisted.
+        let mut mounts: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+        let mut allowed: Vec<PathBuf> = Vec::new();
+
+        let home_host = PathBuf::from(&cfg.home);
+        if let Some(host_dir) = mount_host_dir(&home_host) {
+            mounts.push((host_dir.clone(), PathBuf::from(&cfg.home), false));
+            allowed.push(host_dir);
+        }
+        let cwd_host = PathBuf::from(&cfg.cwd);
+        let cwd_covered = mounts
+            .iter()
+            .any(|(host, _, _)| cwd_host == *host || cwd_host.starts_with(host));
+        if !cwd_covered {
+            if let Some(host_dir) = mount_host_dir(&cwd_host) {
+                mounts.push((host_dir.clone(), PathBuf::from(&cfg.cwd), false));
+                if !allowed.contains(&host_dir) {
+                    allowed.push(host_dir);
+                }
+            }
+        }
+
+        let mut rc_text: Option<(String, String)> = None;
+        if let Some(rc_path) = rc_host.as_ref() {
+            let covered = mounts
+                .iter()
+                .any(|(host, _, _)| rc_path == host || rc_path.starts_with(host));
+            if !covered {
+                let parent = rc_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                if parent != Path::new("/") {
+                    if let Some(parent_dir) = mount_host_dir(&parent) {
+                        let already = mounts
+                            .iter()
+                            .any(|(host, vfs, _)| *host == parent_dir && *vfs == parent_dir);
+                        if !already {
+                            mounts.push((parent_dir.clone(), parent_dir.clone(), true));
+                            if !allowed.contains(&parent_dir) {
+                                allowed.push(parent_dir);
+                            }
+                        }
+                    } else {
+                        let bytes = std::fs::read(rc_path).map_err(|e| {
+                            ShellError::InvalidConfig(format!(
+                                "rc_path could not be read ({}): {e}",
+                                cfg.rc_path
+                            ))
+                        })?;
+                        rc_text = Some((
+                            cfg.rc_path.clone(),
+                            String::from_utf8_lossy(&bytes).into_owned(),
+                        ));
+                    }
+                } else {
+                    let bytes = std::fs::read(rc_path).map_err(|e| {
+                        ShellError::InvalidConfig(format!(
+                            "rc_path could not be read ({}): {e}",
+                            cfg.rc_path
+                        ))
+                    })?;
+                    rc_text = Some((
+                        cfg.rc_path.clone(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ));
+                }
+            }
+        }
+
         let mut builder = Bash::builder()
             .profile(ExecutionProfile::named(ExecutionProfileName::Interactive))
             .username("blink")
@@ -177,26 +346,15 @@ impl Shell {
             builder = builder.env(key.clone(), value.clone());
         }
         builder = builder.env("HOME", cfg.home.clone());
-
-        let mut allowed: Vec<PathBuf> = Vec::new();
-        let home_host = PathBuf::from(&cfg.home);
-        let home_mounted = mount_host_dir(&home_host);
-        if let Some(host_dir) = home_mounted.as_ref() {
-            allowed.push(host_dir.clone());
-            builder = builder.mount_real_readwrite_at(host_dir, &cfg.home);
+        for (host, vfs, readonly) in mounts {
+            builder = if readonly {
+                builder.mount_real_readonly_at(host, vfs)
+            } else {
+                builder.mount_real_readwrite_at(host, vfs)
+            };
         }
-        let cwd_host = PathBuf::from(&cfg.cwd);
-        let cwd_covered_by_home = home_mounted
-            .as_ref()
-            .map(|home| cwd_host != *home && cwd_host.starts_with(home))
-            .unwrap_or(false);
-        if !cwd_covered_by_home {
-            if let Some(host_dir) = mount_host_dir(&cwd_host) {
-                if !allowed.contains(&host_dir) {
-                    allowed.push(host_dir.clone());
-                }
-                builder = builder.mount_real_readwrite_at(host_dir, &cfg.cwd);
-            }
+        if let Some((path, content)) = rc_text {
+            builder = builder.mount_readonly_text(path, content);
         }
         if !allowed.is_empty() {
             builder = builder.allowed_mount_paths(allowed);
@@ -221,6 +379,7 @@ impl Shell {
             cancel,
             timeout: Duration::from_millis(timeout_ms),
             out,
+            host_tasks,
         };
 
         // bashkit's shopt expand_aliases defaults off; interactive bash turns
@@ -233,10 +392,14 @@ impl Shell {
             let exists = shell
                 .rt
                 .block_on(async move { fs.exists(Path::new(&rc_path)).await.unwrap_or(false) });
-            if exists {
-                let script = format!("source {}", shell_single_quote(&cfg.rc_path));
-                let _ = shell.execute(&script);
+            if !exists {
+                return Err(ShellError::InvalidConfig(format!(
+                    "rc_path is not visible in the shell filesystem: {}",
+                    cfg.rc_path
+                )));
             }
+            let script = format!("source {}", shell_single_quote(&cfg.rc_path));
+            let _ = shell.execute(&script);
         }
 
         Ok(shell)

@@ -10,4 +10,4 @@ crate-type = ["staticlib", "rlib"]
 bashkit = { version = "=0.24.0", default-features = false, features = ["realfs"] }
 libc = "0.2"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
