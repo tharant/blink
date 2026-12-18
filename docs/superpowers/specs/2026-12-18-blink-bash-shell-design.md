@@ -442,6 +442,55 @@ Recorded 2026-12-18 so options 3/4 (and 1) can be picked up cold.
 - Blink's own ios_system pipes — partial popen pipelines in the legacy
   `blink>` shell; not bash semantics; untouched.
 
+## Builder-check resolutions (2026-12-18)
+
+Six gaps raised by the builder check; all ruled here (binding, Jacob may
+veto any):
+
+1. **Name collisions / bashkit feature set (D5):** disable bashkit's
+   own optional runtimes (`ssh`, `python`/`cpython`, `typescript`,
+   `sqlite`, `git` cargo features stay OFF). Blink's real commands
+   **deliberately shadow** bashkit's virtual versions for non-core
+   commands — `host_commands` = Blink's registered command names minus
+   bashkit's core text/file utils (`ls`, `cat`, `grep`, `sed`, `awk`,
+   `find`, …; exact set computed from bashkit's builtin list at
+   runtime), minus the interactive-exclusion list. So from inside bash:
+   `curl` is Blink's real curl, `python3`/`lua` are Blink's, `geo` works
+   — scripts really talk to the ios_system host. Core utils remain
+   bashkit builtins over the mounted FS.
+2. **Toggle-ON change boundary (D2):** only the fresh-prompt path
+   switches to Bash. `MCPSession`'s non-prompt flows — mosh restore
+   from encoded state, `initialCommand` + success-URL automation
+   (`blinkshell://run`), Catalyst auto-ssh — keep today's code paths
+   unchanged under the toggle. Automations must not be routed through
+   the buffered bridge (which rejects interactive commands).
+3. **PS1 (D2):** v1 obtains `PS1` with a one-shot shim query after the
+   rc script loads, then expands a simple subset in the shim/controller
+   (`\w`, `\W`, `\u`, `\h`, `\$`, `\n`, `\\`, literal colors/escapes
+   pass through). Dynamic `$(...)`/`\$(...)` prompts are a documented
+   v1 limit. Default prompt `\w$ `.
+4. **`bash` resolution (D3/D5):** from `blink>` the `bash` MAIN command
+   starts an interactive bash session in the current session (`exit`
+   returns to `blink>`); inside bash, `bash -c`/`bash script.sh`
+   resolve to bashkit's own virtual re-invocation builtin (works; not
+   the bridge). `bash` is excluded from `host_commands`; interactive
+   nested bash-in-bash is not supported in v1 (documented).
+5. **REPL input contract (D2):** v1 has no multi-line continuation —
+   constructs spanning lines live in `.bashrc`, sourced files, or
+   scripts (`bash script.sh`, `bash -c`); a syntax error prints bashkit's
+   diagnostic. Commands reading terminal stdin interactively (`read`,
+   bare `cat`) see EOF in v1 — documented limitation (`read` from a
+   here-string/pipe works). Document both in the limitations note.
+6. **Cancel acceptance (D2/G5):** Ctrl-C must return the prompt in
+   ~≤1s for normal commands (`sleep`, `yes | head`). The shim enforces
+   this with a wall-clock execution timeout around the async execute
+   plus bashkit's cooperative `cancel`; if cooperative cancel proves
+   insufficient for a builtin (measured in the Linux `cargo test`
+   suite, which can run now), the shim's fallback is aborting the
+   execute task and recreating the shell from snapshot/final env with
+   cwd/env preserved. Builder measures and pins the behavior in tests;
+   the manual matrix's `sleep 100` row stays as the device check.
+
 ## Open items for Jacob (before build)
 
 1. **Confirm the v1 boundary D4/D5:** no bash readline (Blink's line
