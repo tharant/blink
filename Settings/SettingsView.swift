@@ -41,6 +41,7 @@ struct SettingsView: View {
   @State private var _blinkVersion = UIApplication.blinkShortVersion() ?? ""
   @State private var _iCloudSyncOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigiCloud)
   @State private var _autoLockOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigAutoLock)
+  @State private var _localShellBashOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigLocalShellBash)
   @State private var _xCallbackUrlOn = BLKDefaults.isXCallBackURLEnabled()
   @State private var _defaultUser = BLKDefaults.defaultUserName() ?? ""
   @StateObject private var _entitlements: EntitlementsManager = .shared
@@ -189,6 +190,14 @@ struct SettingsView: View {
         } details: {
           XCallbackUrlSettingsView()
         }
+
+        Toggle("Local Shell: Bash", isOn: $_localShellBashOn)
+          .onChange(of: _localShellBashOn) { newValue in
+            BKUserConfigurationManager.setUserSettingsValue(newValue, forKey: BKUserConfigLocalShellBash)
+          }
+        Text("New local sessions start with a bash-compatible shell instead of blink> (experimental)")
+          .font(.caption)
+          .foregroundColor(.secondary)
       }
 
       Section("Get in touch") {
@@ -241,6 +250,7 @@ struct SettingsView: View {
     .onAppear {
       _iCloudSyncOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigiCloud)
       _autoLockOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigAutoLock)
+      _localShellBashOn = BKUserConfigurationManager.userSettingsValue(forKey: BKUserConfigLocalShellBash)
       _xCallbackUrlOn = BLKDefaults.isXCallBackURLEnabled()
       _defaultUser = BLKDefaults.defaultUserName() ?? ""
 

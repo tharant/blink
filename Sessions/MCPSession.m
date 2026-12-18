@@ -40,6 +40,7 @@
 
 #import "BKUserConfigurationManager.h"
 #import "BlinkPaths.h"
+#import "BashSessionController.h"
 
 #include <ios_system/ios_system.h>
 
@@ -126,7 +127,18 @@
       }
     #else
     if (_device) {
-      [_device prompt:@"blink> " secure:NO shell:YES];
+      if ([BKUserConfigurationManager userSettingsValueForKey:BKUserConfigLocalShellBash]) {
+        BashSessionController *controller = [[BashSessionController alloc] initWithDevice:_device];
+        controller.onExit = ^{
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [self.delegate sessionFinished];
+          });
+        };
+        [controller runInteractive];
+        controller.onExit = nil;
+      } else {
+        [_device prompt:@"blink> " secure:NO shell:YES];
+      }
     }
     #endif
   });
