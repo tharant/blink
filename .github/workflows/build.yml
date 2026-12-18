@@ -43,6 +43,35 @@ jobs:
     - name: copy xcconfig
       run: cp template_setup.xcconfig developer_setup.xcconfig
 
+    - name: use cargo cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo
+          BashShell/blink-bashkit/target
+          BashShell/build
+        key: ${{ runner.os }}-cargo-${{ hashFiles('BashShell/blink-bashkit/Cargo.toml', 'BashShell/blink-bashkit/Cargo.lock', 'BashShell/blink-bashkit/rust-toolchain.toml', 'scripts/build-bashkit.sh') }}
+
+    - name: install rust
+      run: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+        rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+        cargo --version
+
+    - name: cargo test bashkit
+      run: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        cargo test --manifest-path BashShell/blink-bashkit/Cargo.toml
+
+    - name: build bashkit xcframework
+      run: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        ./scripts/build-bashkit.sh
+
     - name: BlinkTests
       run: xcodebuild -project Blink.xcodeproj -scheme BlinkTests -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPad Air (5th generation)' test | xcpretty
 
