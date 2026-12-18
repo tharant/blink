@@ -125,8 +125,8 @@ sandbox; options 3/4 are the escape hatch if it bites.
   signals beyond cooperative cancel, `ulimit` enforcement beyond
   bashkit limits.
 - N3. Running interactive/TUI host commands (`ssh`, `mosh`, `vim`,
-  `less` via ios_system, anything needing the terminal while running)
-  *inside* bashkit in v1 — the bridge is buffered/captured-IO. Phase-2
+  `telnet`, `rlogin`, `scp`, `sftp`, anything needing the terminal while
+  running) *inside* bashkit in v1 — the bridge is buffered/captured-IO. Phase-2
   handoff idea: a bash builtin that parks bashkit, hands the terminal
   to an ios_system command, and resumes after. Documented limitation in
   v1: use `blink>`/host tabs for those.
@@ -191,8 +191,13 @@ Rejected sub-variants:
   Cargo.lock). `crate-type = ["staticlib"]` for iOS, plus `rlib` so
   `cargo test` runs on Linux.
 - C header `BashShell/include/blink_bashkit.h`:
-  - `blink_bash_create(config_json, host_callback, user_data, out_err)`
-  - `blink_bash_execute_streaming(handle, script, out_cb, ctx, out_err)`
+  - `blink_bash_create(config_json, host_cb, out_cb, out_ctx, out_err)`
+    (`out_ctx` is overloaded: same pointer is `out_cb` ctx and `host_cb`
+    `user_data`; NULL passes through)
+  - `blink_bash_execute(handle, script, script_len, out_exit_code, out_err)`
+    (shim streams through `out_cb`; see plan for the final ABI)
+  - `blink_bash_last_exit_requested(handle)` (additive: whether the last
+    execute took the shell `exit` control flow)
   - `blink_bash_cancel(handle)`
   - `blink_bash_free(handle)`
   - `blink_bash_version()` (for the pinned version check)
@@ -271,9 +276,11 @@ Rejected sub-variants:
 
 - **Mechanism:** Blink supplies `host_commands` (names of registered
   Blink/ios_system commands that bashkit does not implement natively —
-  e.g. `python3`, `lua`, `curl`, `scp`, `sftp`, `ssh`, `mosh`,
-  `geo`, `code`, …; builder computes the exact list at runtime from
-  the command dictionaries minus bashkit's builtin set, with an
+  e.g. `curl`, `geo`, `code`, …; builder computes the exact list at
+  runtime from the two live command dictionaries
+  (`commandDictionary.plist`, `blinkCommandsDictionary.plist`;
+  `extraCommandsDictionary.plist` is not loaded with `sideLoading=false`,
+  so `python3`/`lua` are not bridged) minus bashkit's builtin set, with an
   explicit exclusion list = interactive commands).
 - **Execution in Blink (Swift/ObjC callback):** mirror
   `MCPSession._runCommand`'s proven bracket: duplicate `_device.stream`,
@@ -282,10 +289,14 @@ Rejected sub-variants:
   `ios_system(cmdline.UTF8String)` with quoted argv joined shell-safe,
   `ios_waitpid(_pid)`, read captured stdout/stderr from the pipe/temp
   files, free, return `{stdout, stderr, exit_code}`.
-- **Interactive exclusion (N3):** `ssh`, `mosh`, and any command that
-  needs live terminal control are rejected by the bridge with a clear
-  message ("run this from Blink's command prompt or a host tab") —
-  buffered IO is wrong for them; phase-2 handoff is out of scope.
+- **Interactive exclusion (N3):** `ssh`, `mosh`, `vim`, `telnet`,
+  `rlogin`, `scp`, `sftp` and any command that needs live terminal control
+  are rejected by the bridge with a clear message ("run this from Blink's
+  command prompt or a host tab", exit 126) — buffered IO is wrong for
+  them; phase-2 handoff is out of scope. The exclusion set is one shared
+  helper (host_commands removal + `excluded_interactive` + bridge guard);
+  `bash` is excluded from `host_commands` only so bashkit's virtual
+  `bash -c`/script builtin keeps working.
 - Precedence note: bashkit's shell function → special builtin →
   custom builtin → baked-in builtin. Because custom builtins *can*
   override baked-ins, Blink must not register names that bashkit
@@ -455,9 +466,13 @@ veto any):
    bashkit's core text/file utils (`ls`, `cat`, `grep`, `sed`, `awk`,
    `find`, …; exact set computed from bashkit's builtin list at
    runtime), minus the interactive-exclusion list. So from inside bash:
-   `curl` is Blink's real curl, `python3`/`lua` are Blink's, `geo` works
-   — scripts really talk to the ios_system host. Core utils remain
-   bashkit builtins over the mounted FS.
+   `curl` is Blink's real curl, `geo` works — scripts really talk to the
+   ios_system host. Only the two live dictionaries participate
+   (`commandDictionary.plist`, `blinkCommandsDictionary.plist`);
+   `extraCommandsDictionary.plist` is not loaded (`sideLoading=false`), so
+   `python3`/`lua` are not bridged. Core utils remain bashkit builtins over
+   the mounted FS. Interactive exclusions: `ssh`, `mosh`, `vim`, `telnet`,
+   `rlogin`, `scp`, `sftp`.
 2. **Toggle-ON change boundary (D2):** only the fresh-prompt path
    switches to Bash. `MCPSession`'s non-prompt flows — mosh restore
    from encoded state, `initialCommand` + success-URL automation
@@ -495,7 +510,7 @@ veto any):
 
 1. **Confirm the v1 boundary D4/D5:** no bash readline (Blink's line
    editing in v1; bashkit Terminal in a later phase) and no interactive
-   `ssh`/`mosh`/vim inside bash (buffered bridge only) — OK?
+   `ssh`/`mosh`/vim/telnet/rlogin/scp/sftp inside bash (buffered bridge only) — OK?
 2. **`bash` command availability:** `bash` command always registered
    (nested/one-off scripts) even when the default-shell toggle is OFF —
    my call: yes; say if you'd rather gate it on the toggle.

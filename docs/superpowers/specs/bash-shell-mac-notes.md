@@ -43,12 +43,20 @@ the `bash` command.
 - [ ] `bash -c 'echo hi | tr a-z A-Z'` prints `HI`
 - [ ] `bash script.sh arg1 arg2` runs a script file from Blink's filesystem;
       positional params and `BLINK_BASH_ARGS` reflect the args
-- [ ] host bridge from inside bash: `curl --version`, `python3 -c
-      'print(1+1)'`, `geo current` — real Blink commands run, output/exit
-      code returned to the script
+- [ ] `bash ~/script.sh` expands `~/` against Blink's filesystem home
+      (`[BlinkPaths homePath]`), not the app sandbox home
+- [ ] host bridge from inside bash: `curl --version`, `geo current` — real
+      Blink commands run, output/exit code returned to the script
+- [ ] multi-tab host command routing: open two local bash tabs; run a host
+      command (e.g. `curl --version` / `geo current`) in tab A then tab B.
+      Each shell's host callback runs against its own bridge (no cross-tab
+      output, missing bridge, or wrong session); repeat with tabs swapped
 - [ ] `ssh host` from inside bash → rejected with "interactive command not
       supported inside bash; run it from blink> or a host tab" (exit 126);
       no hang, no callback into the buffered bridge
+- [ ] reject rows (`vim`, `telnet`, and similarly `scp`/`sftp`/`rlogin`):
+      `vim file`, `telnet host` from inside bash → same 126 rejection
+      message, no hang; do not test them as working in bash
 - [ ] Ctrl-C during `sleep 100` → command aborts and prompt returns in ~≤1s;
       next command still works
 - [ ] `exit` in swap mode closes the session (like `exit` in `blink>`);
@@ -97,9 +105,23 @@ the `bash` command.
   `$(...)` prompts are not re-evaluated per prompt in v1.
 - `~/.bashrc` is loaded for the interactive REPL only, not for `bash -c` /
   `bash script.sh` (matches non-interactive bash convention).
-- Interactive commands (`ssh`, `mosh`, anything needing the live terminal)
-  are rejected inside bash; use `blink>` or a host tab. Phase-2 idea: park
-  bashkit, hand the terminal to the ios_system command, resume.
+- Interactive commands (`ssh`, `mosh`, `vim`, `telnet`, `rlogin`, `scp`,
+  `sftp`, anything needing the live terminal) are rejected inside bash with
+  exit 126; use `blink>` or a host tab. Phase-2 idea: park bashkit, hand the
+  terminal to the ios_system command, resume.
+- Only the two live command dictionaries participate
+  (`commandDictionary.plist`, `blinkCommandsDictionary.plist`);
+  `extraCommandsDictionary.plist` is not loaded with `sideLoading=false`, so
+  `python3`/`lua` are not bridged and were removed from the matrix/help
+  claims. `curl`, `geo`, ... are bridged.
+- `terminate` cannot cancel during `blink_bash_create`/`~/.bashrc` sourcing
+  (documented v1 limit; create/rc is not restructured).
+- Host callbacks are serialized per bridge (`_hostExecutionLock`); concurrent
+  bash jobs (`host-a & host-b &`) run sequentially through the ios_system
+  bracket, and cancel never waits on that lock.
+- The per-bridge ios_system session record is retained for the bridge's
+  lifetime: `ios_closeSession()` clears the calling thread's TLS
+  `currentSession` unconditionally, so it is not safe to call from teardown.
 - Nested interactive bash-in-bash is unsupported in v1 (each `bash` command
   starts its own handle; `bash -c`/script dispatch inside bash is bashkit's
   virtual builtin).
@@ -116,7 +138,8 @@ Task 1 (shim crate):
 - double-mount when cwd == home
 - explicit tokio `macros` feature in Cargo.toml
 - silent in-memory fallback if home/cwd absent at create
-- `user_data` ABI note
+- `user_data` ABI note (resolved in final fix wave: out_ctx is passed as
+  host_cb user_data)
 - excluded-command test doesn't assert the 126 exit prefix explicitly
 - test race / `assert_eq!` inside `extern "C"`
 - ignored startup `shopt`/rc errors
@@ -134,8 +157,10 @@ Task 2 (ObjC controller/bridge/command/settings):
 - `ensureHandle`/`cleanupHandle` theoretical concurrent-call clobber (no
   current call pattern)
 - single-pid cancellation bookkeeping + narrow cancel/start window
+  (resolved in final fix wave: serialized bridge, atomic fork/register,
+  bounded terminate retry)
 - transient POLLHUP `_EOT` micro-window
 - `prepareHostSession` cross-tab context mutation
 - nested `bash` runs on `_cmdQueue`
-- host session record retained
+- host session record retained (documented not safe to close in teardown)
 - `__blink_bash_prompt_status` shell var exposure
