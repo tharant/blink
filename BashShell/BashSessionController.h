@@ -33,6 +33,8 @@
 
 #import "TermDevice.h"
 
+@class BashHostBridge;
+
 NS_ASSUME_NONNULL_BEGIN
 
 @interface BashSessionController : NSObject <TermDeviceReadlineListener>
@@ -43,12 +45,24 @@ NS_ASSUME_NONNULL_BEGIN
 /// so swap-mode callers can finish their session. Not invoked on start failure.
 @property (nonatomic, copy, nullable) void (^onExit)(void);
 
+/// YES when runInteractive failed to create the bash handle. Callers decide
+/// whether to fall back to the blink> prompt (swap mode) or return an error
+/// (nested `bash` command).
+@property (nonatomic, readonly) BOOL startupFailed;
+
+/// Internal host bridge (used by the C host callback to resolve its owner).
+@property (nonatomic, readonly, nullable) BashHostBridge *hostBridge;
+
 - (instancetype)initWithDevice:(nullable TermDevice *)device;
 - (instancetype)initWithDevice:(nullable TermDevice *)device interactive:(BOOL)interactive;
 
 /// Runs the interactive REPL (loads the rc script, queries PS1, reads whole
 /// lines from the device) until `exit`/EOF. Returns when the shell exits.
 - (void)runInteractive;
+
+/// Cancels any running command/prompt and causes the interactive loop to
+/// unwind. Called by MCPSession.kill on teardown.
+- (void)terminate;
 
 /// Runs a single script (non-interactive, no rc script) streaming output to
 /// the device. Returns the script's exit code. Positional arguments are

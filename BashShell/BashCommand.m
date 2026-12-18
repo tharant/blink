@@ -139,5 +139,5 @@ int blink_bash_main(int argc, char *argv[]) {
 
   BashSessionController *controller = [[BashSessionController alloc] initWithDevice:device];
   [controller runInteractive];
-  return 0;
+  return controller.startupFailed ? 1 : 0;
 }

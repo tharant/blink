@@ -42,6 +42,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithDevice:(nullable TermDevice *)device;
 
+/// Captures the calling thread's ios_system session context so host callbacks
+/// that run on a shim worker/blocking thread can attach to a valid session.
+- (void)captureCurrentContext;
+
 /// Builds the config JSON consumed by blink_bash_create / the Rust shim.
 + (NSString *)configJSONWithInteractive:(BOOL)interactive
                      extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment;
@@ -60,6 +64,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// host_cb user_data is not part of the create signature).
 + (void)setActiveBridge:(nullable BashHostBridge *)bridge;
 + (nullable BashHostBridge *)activeBridge;
+
+/// Registers/unregisters a live bridge so host callbacks invoked on a shim
+/// worker thread (where the controller thread's TLS is unavailable) can find
+/// the owning bridge. Registered for the controller's lifetime only.
++ (void)registerBridge:(BashHostBridge *)bridge;
++ (void)unregisterBridge:(BashHostBridge *)bridge;
+
+/// Per-execute lifecycle around blink_bash_execute.
+- (void)beginExecute;
+- (void)cancelActiveCommand;
+- (void)waitForActiveCallbacks;
 
 @end
 

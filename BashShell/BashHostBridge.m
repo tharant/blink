@@ -30,17 +30,25 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 #import "BashHostBridge.h"
+#import "BashSessionController.h"
 #import "BlinkPaths.h"
 #import "TermDevice.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <ios_system/ios_system.h>
 
 static __thread void *BashActiveBridge = NULL;
+static NSMutableArray<BashHostBridge *> *BashRegisteredBridges = nil;
 
 static NSString *BashCString(const char *s) {
   if (!s) {
@@ -71,6 +79,39 @@ static void BashAssignBuffer(char * _Nullable * _Nullable out,
   }
 }
 
+static int BashWriteAll(int fd, const void *bytes, size_t len) {
+  const uint8_t *cursor = (const uint8_t *)bytes;
+  size_t written = 0;
+  while (written < len) {
+    ssize_t n = write(fd, cursor + written, len - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if (n == 0) {
+      return -1;
+    }
+    written += (size_t)n;
+  }
+  return 0;
+}
+
+static FILE *BashOpenPrivateStream(NSString *path, const char *mode) {
+  int fd = open(path.fileSystemRepresentation,
+                O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,
+                S_IRUSR | S_IWUSR);
+  if (fd < 0) {
+    return NULL;
+  }
+  FILE *file = fdopen(fd, mode);
+  if (!file) {
+    close(fd);
+  }
+  return file;
+}
+
 /// Core-utility names that bashkit implements natively (bashkit 0.24.0
 /// builtins) and that must not be shadowed by Blink's ios_system commands.
 /// Includes the plan's pinned list plus the remaining bashkit builtins found
@@ -88,8 +129,9 @@ static NSSet<NSString *> *BashCoreUtilityDenylist(void) {
       @"dirname", @"readlink", @"realpath", @"chmod", @"stat", @"date",
       @"sleep", @"true", @"false", @"test", @"env", @"export", @"pwd", @"cd",
       // Other bashkit builtins present in Blink's command dictionaries
-      @"bc", @"clear", @"diff", @"du", @"gunzip", @"gzip", @"help", @"history",
-      @"less", @"ln", @"printenv", @"rmdir", @"sum", @"tar", @"uname",
+      @"bc", @"clear", @"diff", @"du", @"egrep", @"fgrep", @"gunzip", @"gzip",
+      @"help", @"history", @"less", @"link", @"ln", @"printenv", @"rmdir",
+      @"sum", @"tar", @"uname", @"unlink", @"uptime", @"whoami",
     ]];
   });
   return denylist;
@@ -119,23 +161,97 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
                 outStderr:(char **)outStderr
              outStderrLen:(size_t *)outStderrLen
               outExitCode:(int *)outExitCode;
+- (void)prepareHostSession;
+- (BOOL)isCancelRequested;
+- (void)setActiveHostPid:(pid_t)pid;
+- (void)terminateIosPid:(pid_t)pid;
+- (int)performHostCallback:(void *)userData
+                      name:(const char *)name
+                      argv:(const char *const *)argv
+                      argc:(int)argc
+                stdinBytes:(const char *)stdinBytes
+                  stdinLen:(size_t)stdinLen
+                       cwd:(const char *)cwd
+                 outStdout:(char **)outStdout
+              outStdoutLen:(size_t *)outStdoutLen
+                 outStderr:(char **)outStderr
+              outStderrLen:(size_t *)outStderrLen
+               outExitCode:(int *)outExitCode
+               commandName:(NSString *)commandName;
 @end
 
-@implementation BashHostBridge
+@implementation BashHostBridge {
+  NSCondition *_callbackCondition;
+  NSUInteger _activeCallbackCount;
+  BOOL _cancelRequested;
+  pid_t _activeHostPid;
+  void *_sessionContext;
+  char *_hostSessionKey;
+}
 
 - (instancetype)initWithDevice:(TermDevice *)device {
   if (self = [super init]) {
     _device = device;
+    _callbackCondition = [[NSCondition alloc] init];
+    _activeCallbackCount = 0;
+    _cancelRequested = NO;
+    _activeHostPid = 0;
+    [self captureCurrentContext];
+    NSString *key = [NSString stringWithFormat:@"blink-bash-host-%@", [NSUUID UUID].UUIDString];
+    _hostSessionKey = strdup(key.UTF8String);
   }
   return self;
+}
+
+- (void)dealloc {
+  if (_hostSessionKey) {
+    free(_hostSessionKey);
+    _hostSessionKey = NULL;
+  }
+}
+
+- (void)captureCurrentContext {
+  void *context = ios_getContext();
+  if (!context) {
+    context = thread_context;
+  }
+  _sessionContext = context;
 }
 
 + (void)setActiveBridge:(BashHostBridge *)bridge {
   BashActiveBridge = (__bridge void *)bridge;
 }
 
++ (void)registerBridge:(BashHostBridge *)bridge {
+  if (!bridge) {
+    return;
+  }
+  @synchronized([BashHostBridge class]) {
+    if (!BashRegisteredBridges) {
+      BashRegisteredBridges = [NSMutableArray array];
+    }
+    if (![BashRegisteredBridges containsObject:bridge]) {
+      [BashRegisteredBridges addObject:bridge];
+    }
+  }
+}
+
++ (void)unregisterBridge:(BashHostBridge *)bridge {
+  if (!bridge) {
+    return;
+  }
+  @synchronized([BashHostBridge class]) {
+    [BashRegisteredBridges removeObject:bridge];
+  }
+}
+
 + (BashHostBridge *)activeBridge {
-  return (__bridge BashHostBridge *)BashActiveBridge;
+  if (BashActiveBridge) {
+    return (__bridge BashHostBridge *)BashActiveBridge;
+  }
+  @synchronized([BashHostBridge class]) {
+    return BashRegisteredBridges.lastObject;
+  }
 }
 
 + (NSArray<NSString *> *)hostCommands {
@@ -243,6 +359,96 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"{}";
 }
 
+#pragma mark - Host callback lifecycle / cancellation
+
+- (BOOL)isCancelRequested {
+  [_callbackCondition lock];
+  BOOL cancelled = _cancelRequested;
+  [_callbackCondition unlock];
+  return cancelled;
+}
+
+- (void)beginExecute {
+  [self waitForActiveCallbacks];
+  [_callbackCondition lock];
+  _cancelRequested = NO;
+  _activeHostPid = 0;
+  [_callbackCondition unlock];
+}
+
+- (void)setActiveHostPid:(pid_t)pid {
+  [_callbackCondition lock];
+  _activeHostPid = pid;
+  [_callbackCondition unlock];
+}
+
+- (void)cancelActiveCommand {
+  pid_t pid = 0;
+  [_callbackCondition lock];
+  _cancelRequested = YES;
+  pid = _activeHostPid;
+  [_callbackCondition unlock];
+  if (pid > 0) {
+    [self terminateIosPid:pid];
+  }
+}
+
+- (void)waitForActiveCallbacks {
+  [_callbackCondition lock];
+  while (_activeCallbackCount > 0) {
+    [_callbackCondition wait];
+  }
+  [_callbackCondition unlock];
+}
+
+- (void)terminateIosPid:(pid_t)pid {
+  if (pid <= 0) {
+    return;
+  }
+  pthread_t thread = ios_getThreadId(pid);
+  if ((intptr_t)thread <= 0) {
+    // 0 = already finished; -1 = not started yet (the wait loop retries).
+    return;
+  }
+  struct sigaction action;
+  if (sigaction(SIGINT, NULL, &action) == 0 &&
+      action.sa_handler != SIG_DFL &&
+      action.sa_handler != SIG_IGN) {
+    // Mirror ios_kill(): deliver SIGINT when the command installed a handler.
+    ios_killpid(pid, SIGINT);
+  } else {
+    pthread_cancel(thread);
+  }
+}
+
+- (void)prepareHostSession {
+  void *context = _sessionContext;
+  if (!context || !_hostSessionKey) {
+    return;
+  }
+  void *current = ios_getContext();
+  if (current == context) {
+    return;
+  }
+  @synchronized([BashHostBridge class]) {
+    current = ios_getContext();
+    if (current != context) {
+      if (current == NULL) {
+        ios_switchSession(_hostSessionKey);
+        ios_setContext(context);
+        TermDevice *device = self.device;
+        if (device) {
+          ios_setWindowSize((int)device.cols, (int)device.rows, _hostSessionKey);
+        }
+      } else {
+        ios_setContext(context);
+      }
+    }
+  }
+}
+
+#pragma mark - Host callback
+
 - (int)handleHostCallback:(void *)userData
                      name:(const char *)name
                      argv:(const char *const *)argv
@@ -255,9 +461,62 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
                 outStderr:(char **)outStderr
              outStderrLen:(size_t *)outStderrLen
               outExitCode:(int *)outExitCode {
+  NSString *commandName = BashCString(name);
+  [_callbackCondition lock];
+  _activeCallbackCount += 1;
+  BOOL cancelled = _cancelRequested;
+  [_callbackCondition unlock];
+
+  int result = 0;
+  if (cancelled) {
+    NSData *empty = [NSData data];
+    NSString *message = [NSString stringWithFormat:@"%@: cancelled\n",
+                         commandName.length > 0 ? commandName : @"bash"];
+    NSData *errorData = [message dataUsingEncoding:NSUTF8StringEncoding] ?: empty;
+    BashAssignBuffer(outStdout, outStdoutLen, empty);
+    BashAssignBuffer(outStderr, outStderrLen, errorData);
+    if (outExitCode) {
+      *outExitCode = 130;
+    }
+  } else {
+    result = [self performHostCallback:userData
+                                  name:name
+                                  argv:argv
+                                  argc:argc
+                            stdinBytes:stdinBytes
+                              stdinLen:stdinLen
+                                   cwd:cwd
+                             outStdout:outStdout
+                          outStdoutLen:outStdoutLen
+                             outStderr:outStderr
+                          outStderrLen:outStderrLen
+                           outExitCode:outExitCode
+                           commandName:commandName];
+  }
+
+  [_callbackCondition lock];
+  _activeHostPid = 0;
+  _activeCallbackCount -= 1;
+  [_callbackCondition broadcast];
+  [_callbackCondition unlock];
+  return result;
+}
+
+- (int)performHostCallback:(void *)userData
+                      name:(const char *)name
+                      argv:(const char *const *)argv
+                      argc:(int)argc
+                stdinBytes:(const char *)stdinBytes
+                  stdinLen:(size_t)stdinLen
+                       cwd:(const char *)cwd
+                 outStdout:(char **)outStdout
+              outStdoutLen:(size_t *)outStdoutLen
+                 outStderr:(char **)outStderr
+              outStderrLen:(size_t *)outStderrLen
+               outExitCode:(int *)outExitCode
+               commandName:(NSString *)commandName {
   (void)userData;
 
-  NSString *commandName = BashCString(name);
   NSData *empty = [NSData data];
   NSData *outData = empty;
   NSData *errData = empty;
@@ -307,21 +566,25 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   NSData *stdinData = (stdinBytes && stdinLen > 0)
     ? [NSData dataWithBytes:stdinBytes length:stdinLen]
     : empty;
-  if (![stdinData writeToFile:inPath atomically:NO]) {
-    NSString *message = [NSString stringWithFormat:@"blink-bash: cannot create stdin temp file for %@\n", commandName];
-    errData = [message dataUsingEncoding:NSUTF8StringEncoding] ?: empty;
-    cleanupFiles();
-    BashAssignBuffer(outStdout, outStdoutLen, outData);
-    BashAssignBuffer(outStderr, outStderrLen, errData);
-    if (outExitCode) *outExitCode = 1;
-    return 0;
+  FILE *inFile = NULL;
+  int inFd = open(inPath.fileSystemRepresentation,
+                  O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,
+                  S_IRUSR | S_IWUSR);
+  if (inFd >= 0) {
+    BOOL ok = (BashWriteAll(inFd, stdinData.bytes, stdinData.length) == 0) &&
+              (lseek(inFd, 0, SEEK_SET) >= 0);
+    if (ok) {
+      inFile = fdopen(inFd, "rb");
+    }
+    if (!inFile) {
+      close(inFd);
+    }
   }
+  FILE *outFile = BashOpenPrivateStream(outPath, "wb+");
+  FILE *errFile = BashOpenPrivateStream(errPath, "wb+");
 
-  FILE *inFile = fopen(inPath.fileSystemRepresentation, "rb");
-  FILE *outFile = fopen(outPath.fileSystemRepresentation, "wb+");
-  FILE *errFile = fopen(errPath.fileSystemRepresentation, "wb+");
   if (!inFile || !outFile || !errFile) {
-    NSString *message = [NSString stringWithFormat:@"blink-bash: cannot open temp files for %@\n", commandName];
+    NSString *message = [NSString stringWithFormat:@"blink-bash: cannot create temp files for %@\n", commandName];
     errData = [message dataUsingEncoding:NSUTF8StringEncoding] ?: empty;
     if (inFile) fclose(inFile);
     if (outFile) fclose(outFile);
@@ -335,22 +598,32 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   setvbuf(outFile, NULL, _IONBF, 0);
   setvbuf(errFile, NULL, _IONBF, 0);
 
-  FILE *tty = fdopen(dup(fileno(inFile)), "rb");
+  int ttyFd = dup(fileno(inFile));
+  FILE *tty = NULL;
+  if (ttyFd >= 0) {
+    tty = fdopen(ttyFd, "rb");
+    if (!tty) {
+      close(ttyFd);
+    }
+  }
 
-  // Save the caller's thread-local streams; nested bash (the `bash` command
-  // itself) runs inside an ios_system command thread whose streams point at
-  // the terminal.
+  // Save the caller's thread-local streams/context; on a shim blocking task
+  // thread they are NULL and the host session below supplies the MCP context.
   FILE *savedIn = thread_stdin;
   FILE *savedOut = thread_stdout;
   FILE *savedErr = thread_stderr;
+  void *savedContext = thread_context;
+  void *savedSessionContext = ios_getContext();
 
   NSString *originalCwd = [fileManager currentDirectoryPath];
   NSString *targetCwd = cwd ? BashCString(cwd) : @"";
   BOOL isDir = NO;
+  [self prepareHostSession];
   if (targetCwd.length > 0 && [fileManager fileExistsAtPath:targetCwd isDirectory:&isDir] && isDir) {
     ios_setDirectoryURL([NSURL fileURLWithPath:targetCwd]);
   }
 
+  thread_context = _sessionContext;
   ios_setStreams(inFile, outFile, errFile);
   thread_stdin = inFile;
   thread_stdout = outFile;
@@ -359,14 +632,51 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
     ios_settty(tty);
   }
 
-  pid_t pid = ios_fork();
-  int rc = ios_system(commandLine.UTF8String);
-  ios_waitpid(pid);
-  exitCode = ios_getCommandStatus();
-  ios_releaseThreadId(pid);
-  if (rc != 0 && exitCode == 0) {
-    exitCode = rc;
+  BOOL cancelled = [self isCancelRequested];
+  pid_t pid = 0;
+  int rc = 0;
+  if (!cancelled) {
+    pid = ios_fork();
+    [self setActiveHostPid:pid];
+    cancelled = [self isCancelRequested];
+    if (cancelled) {
+      ios_releaseThreadId(pid);
+      pid = 0;
+    }
   }
+  if (!cancelled) {
+    rc = ios_system(commandLine.UTF8String);
+    cancelled = [self isCancelRequested];
+    if (cancelled) {
+      [self terminateIosPid:pid];
+    }
+    BOOL cancelSent = cancelled;
+    for (;;) {
+      pthread_t thread = ios_getThreadId(pid);
+      if ((intptr_t)thread == 0) {
+        break;
+      }
+      if (!cancelSent && [self isCancelRequested]) {
+        if ((intptr_t)thread > 0) {
+          [self terminateIosPid:pid];
+          cancelSent = YES;
+        }
+      }
+      usleep(1000);
+    }
+    cancelled = [self isCancelRequested];
+    exitCode = ios_getCommandStatus();
+    if (cancelled) {
+      exitCode = 130;
+    }
+    if (rc != 0 && exitCode == 0) {
+      exitCode = rc;
+    }
+    ios_releaseThreadId(pid);
+  } else {
+    exitCode = 130;
+  }
+
   fflush(outFile);
   fflush(errFile);
 
@@ -388,9 +698,13 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   thread_stdin = savedIn;
   thread_stdout = savedOut;
   thread_stderr = savedErr;
+  thread_context = savedContext;
 
   if (originalCwd.length > 0 && ![originalCwd isEqualToString:targetCwd]) {
     ios_setDirectoryURL([NSURL fileURLWithPath:originalCwd]);
+  }
+  if (savedSessionContext != _sessionContext && ios_getContext() == _sessionContext) {
+    ios_setContext(savedSessionContext);
   }
 
   fclose(inFile);
@@ -401,9 +715,20 @@ static NSSet<NSString *> *BashExcludedCommands(void) {
   errData = [NSData dataWithContentsOfFile:errPath] ?: empty;
   cleanupFiles();
 
+  if (cancelled) {
+    NSMutableData *combined = [NSMutableData dataWithData:errData];
+    NSString *message = [NSString stringWithFormat:@"%@: cancelled\n",
+                         commandName.length > 0 ? commandName : @"bash"];
+    NSData *messageData = [message dataUsingEncoding:NSUTF8StringEncoding];
+    if (messageData) {
+      [combined appendData:messageData];
+    }
+    errData = combined;
+  }
+
   BashAssignBuffer(outStdout, outStdoutLen, outData);
   BashAssignBuffer(outStderr, outStderrLen, errData);
-  if (outExitCode) *outExitCode = exitCode;
+  if (outExitCode) *outExitCode = cancelled ? 130 : exitCode;
   return 0;
 }
 
@@ -418,6 +743,15 @@ int BashHostBridgeCallback(void * _Nullable user_data,
                            char **out_stderr, size_t *out_stderr_len,
                            int *out_exit_code) {
   BashHostBridge *bridge = [BashHostBridge activeBridge];
+  if (user_data) {
+    id object = (__bridge id)user_data;
+    if ([object isKindOfClass:[BashSessionController class]]) {
+      BashHostBridge *controllerBridge = [(BashSessionController *)object hostBridge];
+      if (controllerBridge) {
+        bridge = controllerBridge;
+      }
+    }
+  }
   if (!bridge) {
     NSData *message = [@"blink-bash: host bridge is not active\n" dataUsingEncoding:NSUTF8StringEncoding];
     BashAssignBuffer(out_stdout, out_stdout_len, [NSData data]);

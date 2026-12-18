@@ -33,6 +33,7 @@
 #import "BashHostBridge.h"
 #import "BlinkPaths.h"
 
+#include <dispatch/dispatch.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,12 @@
 #include <unistd.h>
 
 #import "blink_bashkit.h"
+
+typedef NS_ENUM(NSInteger, BashLineResult) {
+  BashLineResultLine,
+  BashLineResultInterrupted,
+  BashLineResultEOF,
+};
 
 @interface BashSessionController ()
 - (void)writeOutputBytes:(const char *)bytes length:(size_t)len stream:(int)stream;
@@ -58,6 +65,7 @@
 - (NSString *)currentPrompt;
 - (BOOL)isExitCommand:(NSString *)line;
 - (BOOL)deviceInputHungUp;
+- (BashLineResult)waitForLineWithPrompt:(NSString *)prompt line:(NSString * _Nullable * _Nullable)outLine;
 @end
 
 static NSString *BashCharacterString(unichar c) {
@@ -79,13 +87,20 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   BOOL _interactive;
   BOOL _running;
   BOOL _executing;
-  BOOL _promptInterrupted;
-  BOOL _promptEof;
+  BOOL _terminated;
+  BOOL _startupFailed;
+  BOOL _bridgeRegistered;
   BOOL _capturingOutput;
   NSMutableData *_capturedOutput;
   NSString *_interactivePS1;
   NSString *_interactiveCwd;
   BOOL _interactivePS1Loaded;
+  dispatch_semaphore_t _lineSema;
+  BOOL _waitingForLine;
+  BOOL _lineWasSubmitted;
+  NSString *_pendingLine;
+  BOOL _promptInterrupted;
+  BOOL _promptEof;
 }
 
 - (instancetype)initWithDevice:(TermDevice *)device {
@@ -103,6 +118,14 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 
 - (void)dealloc {
   [self cleanupHandle];
+}
+
+- (BOOL)startupFailed {
+  return _startupFailed;
+}
+
+- (BashHostBridge *)hostBridge {
+  return _bridge;
 }
 
 #pragma mark - Output
@@ -152,23 +175,28 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   if (_handle) {
     return YES;
   }
+  [_bridge captureCurrentContext];
   NSString *config = [BashHostBridge configJSONWithInteractive:interactive
                                               extraEnvironment:extraEnvironment];
   char *error = NULL;
-  BashHostBridge *previousBridge = [BashHostBridge activeBridge];
+  [BashHostBridge registerBridge:_bridge];
+  _bridgeRegistered = YES;
   [BashHostBridge setActiveBridge:_bridge];
   blink_bash *handle = blink_bash_create(config.UTF8String,
                                          BashHostBridgeCallback,
                                          BashOutputCallback,
                                          (__bridge void *)self,
                                          &error);
-  [BashHostBridge setActiveBridge:previousBridge];
+  [BashHostBridge setActiveBridge:nil];
   if (!handle) {
+    [BashHostBridge unregisterBridge:_bridge];
+    _bridgeRegistered = NO;
     NSString *message = nil;
     if (error) {
       message = [NSString stringWithUTF8String:error];
       blink_bash_free_string(error);
     }
+    _startupFailed = YES;
     if (errorMessage) {
       *errorMessage = message ?: @"blink-bash: failed to start";
     }
@@ -179,11 +207,25 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 }
 
 - (void)cleanupHandle {
+  BashHostBridge *bridge = _bridge;
+  blink_bash *handle = NULL;
   @synchronized(self) {
-    if (_handle) {
-      blink_bash_free(_handle);
-      _handle = NULL;
-    }
+    handle = _handle;
+    _handle = NULL;
+  }
+  if (handle) {
+    blink_bash_cancel(handle);
+  }
+  [bridge cancelActiveCommand];
+  if (handle) {
+    // blink_bash_free waits for any abandoned host-callback task; the bridge
+    // remains registered and alive until that completes.
+    blink_bash_free(handle);
+  }
+  [bridge waitForActiveCallbacks];
+  if (_bridgeRegistered) {
+    [BashHostBridge unregisterBridge:bridge];
+    _bridgeRegistered = NO;
   }
 }
 
@@ -213,7 +255,7 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   NSString *body = script ?: @"";
   int exitCode = 0;
   char *error = NULL;
-  BashHostBridge *previousBridge = [BashHostBridge activeBridge];
+  [_bridge beginExecute];
   @synchronized(self) {
     _executing = YES;
   }
@@ -223,9 +265,14 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
                               strlen(body.UTF8String),
                               &exitCode,
                               &error);
-  [BashHostBridge setActiveBridge:previousBridge];
+  [BashHostBridge setActiveBridge:nil];
   @synchronized(self) {
     _executing = NO;
+  }
+  if (rc != 0 || error) {
+    // A cancel/timeout may have abandoned an in-flight blocking host callback.
+    blink_bash_cancel(_handle);
+    [_bridge cancelActiveCommand];
   }
   if (error) {
     NSString *message = [NSString stringWithUTF8String:error];
@@ -252,14 +299,19 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   _capturedOutput = [NSMutableData data];
   int exitCode = 0;
   char *error = NULL;
-  BashHostBridge *previousBridge = [BashHostBridge activeBridge];
+  @synchronized(self) {
+    _executing = YES;
+  }
   [BashHostBridge setActiveBridge:_bridge];
   int rc = blink_bash_execute(_handle,
                               command.UTF8String,
                               strlen(command.UTF8String),
                               &exitCode,
                               &error);
-  [BashHostBridge setActiveBridge:previousBridge];
+  [BashHostBridge setActiveBridge:nil];
+  @synchronized(self) {
+    _executing = NO;
+  }
   _capturingOutput = NO;
   if (error) {
     blink_bash_free_string(error);
@@ -289,9 +341,16 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 - (NSString *)expandPrompt:(NSString *)ps1 cwd:(NSString *)cwd {
   NSString *raw = ps1.length > 0 ? ps1 : @"\\w\\$ ";
   NSString *displayCwd = [self displayCwdForCwd:cwd];
-  NSString *baseName = cwd.lastPathComponent;
-  if (baseName.length == 0) {
+  NSString *baseName = nil;
+  if ([displayCwd isEqualToString:@"~"]) {
+    baseName = @"~";
+  } else if ([displayCwd isEqualToString:@"/"]) {
     baseName = @"/";
+  } else {
+    baseName = displayCwd.lastPathComponent;
+    if (baseName.length == 0) {
+      baseName = @"/";
+    }
   }
   NSMutableString *out = [NSMutableString string];
   NSUInteger length = raw.length;
@@ -368,7 +427,7 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   _interactivePS1 = nil;
   // Resolution 3: PS1 is queried once after the rc script loaded. Dynamic
   // $(...) prompts are not re-evaluated on every prompt in v1.
-  NSString *query = @"printf '%s\\036%s' \"$PWD\" \"$PS1\"";
+  NSString *query = @"builtin printf '%s\\036%s' \"$PWD\" \"$PS1\"";
   NSString *result = [self captureCommand:query];
   if (result.length > 0) {
     NSString *separator = BashCharacterString(0x1e);
@@ -388,7 +447,7 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   } else {
     // Refresh cwd for \w / \W, preserving the previous $? so a prompt
     // redraw does not clobber the user's last exit status.
-    NSString *query = @"__blink_rc=$?; printf '%s\\036%s' \"$PWD\" \"$__blink_rc\"; (exit \"$__blink_rc\")";
+    NSString *query = @"__blink_bash_prompt_status=$?; builtin printf '%s\\036%s' \"$PWD\" \"$__blink_bash_prompt_status\"; (exit \"$__blink_bash_prompt_status\")";
     NSString *result = [self captureCommand:query];
     if (result.length > 0) {
       NSString *separator = BashCharacterString(0x1e);
@@ -430,57 +489,142 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   }
   FILE *in = device.stream.in;
   if (!in) {
-    return YES;
+    return NO;
   }
   int fd = fileno(in);
   if (fd < 0) {
-    return YES;
+    return NO;
   }
   struct pollfd descriptor = { .fd = fd, .events = 0, .revents = 0 };
   int result = poll(&descriptor, 1, 0);
-  return result > 0 && (descriptor.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+  // POLLNVAL can appear briefly while Ctrl-C's _EOT swaps the stdin pipe;
+  // only a genuine hangup (write end closed) ends the shell.
+  return result > 0 && (descriptor.revents & POLLHUP) != 0;
+}
+
+- (BashLineResult)waitForLineWithPrompt:(NSString *)prompt line:(NSString **)outLine {
+  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+  BOOL terminated = NO;
+  @synchronized(self) {
+    _lineSema = sema;
+    _waitingForLine = YES;
+    _pendingLine = nil;
+    _lineWasSubmitted = NO;
+    _promptInterrupted = NO;
+    _promptEof = NO;
+    terminated = _terminated;
+  }
+  if (terminated) {
+    @synchronized(self) {
+      _waitingForLine = NO;
+      if (_lineSema == sema) {
+        _lineSema = nil;
+      }
+    }
+    return BashLineResultEOF;
+  }
+  TermDevice *device = self.device;
+  if (!device) {
+    @synchronized(self) {
+      _waitingForLine = NO;
+      if (_lineSema == sema) {
+        _lineSema = nil;
+      }
+    }
+    return BashLineResultEOF;
+  }
+  [device prompt:prompt secure:NO shell:YES];
+
+  BOOL hungUp = NO;
+  for (;;) {
+    long waitResult = dispatch_semaphore_wait(sema,
+      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)));
+    if (waitResult == 0) {
+      break;
+    }
+    if ([self deviceInputHungUp]) {
+      hungUp = YES;
+      break;
+    }
+    @synchronized(self) {
+      terminated = _terminated;
+    }
+    if (terminated) {
+      break;
+    }
+  }
+
+  BOOL submitted = NO;
+  BOOL interrupted = NO;
+  BOOL eofFlag = NO;
+  NSString *line = nil;
+  @synchronized(self) {
+    _waitingForLine = NO;
+    if (_lineSema == sema) {
+      _lineSema = nil;
+    }
+    submitted = _lineWasSubmitted;
+    line = _pendingLine;
+    interrupted = _promptInterrupted;
+    eofFlag = _promptEof;
+    terminated = _terminated;
+    _pendingLine = nil;
+    _lineWasSubmitted = NO;
+    _promptInterrupted = NO;
+    _promptEof = NO;
+  }
+  if (submitted) {
+    if (outLine) {
+      *outLine = line ?: @"";
+    }
+    return BashLineResultLine;
+  }
+  if (eofFlag || terminated || hungUp) {
+    return BashLineResultEOF;
+  }
+  if (interrupted) {
+    return BashLineResultInterrupted;
+  }
+  return BashLineResultEOF;
 }
 
 - (void)runInteractive {
+  _startupFailed = NO;
   TermDevice *device = self.device;
   if (!device) {
+    _startupFailed = YES;
     return;
   }
   NSString *errorMessage = nil;
   if (![self ensureHandleWithInteractive:YES extraEnvironment:nil errorMessage:&errorMessage]) {
     [self writeErrorString:errorMessage ?: @"blink-bash: failed to start"];
-    [device prompt:@"blink> " secure:NO shell:YES];
     return;
   }
 
   [self beginListener];
   _running = YES;
   while (_running) {
-    if ([self deviceInputHungUp]) {
+    BOOL terminated = NO;
+    @synchronized(self) {
+      terminated = _terminated;
+    }
+    if (terminated || [self deviceInputHungUp]) {
       break;
     }
     NSString *prompt = [self currentPrompt];
-    if ([self deviceInputHungUp]) {
-      break;
-    }
     @synchronized(self) {
-      _promptInterrupted = NO;
-      _promptEof = NO;
+      terminated = _terminated;
     }
-    NSString *line = [device readline:prompt secure:NO];
-    if (!line) {
-      BOOL interrupted = NO;
-      BOOL eof = NO;
-      @synchronized(self) {
-        interrupted = _promptInterrupted;
-        eof = _promptEof;
-        _promptInterrupted = NO;
-        _promptEof = NO;
-      }
-      if (interrupted && !eof) {
-        continue;
-      }
+    if (terminated) {
       break;
+    }
+    NSString *line = nil;
+    BashLineResult result = [self waitForLineWithPrompt:prompt line:&line];
+    if (result == BashLineResultEOF) {
+      break;
+    }
+    if (result == BashLineResultInterrupted) {
+      continue;
     }
     if (line.length == 0) {
       continue;
@@ -497,6 +641,23 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
   void (^onExit)(void) = self.onExit;
   if (onExit) {
     onExit();
+  }
+}
+
+- (void)terminate {
+  blink_bash *handle = NULL;
+  dispatch_semaphore_t sema = nil;
+  @synchronized(self) {
+    _terminated = YES;
+    handle = _handle;
+    sema = _lineSema;
+  }
+  if (handle) {
+    blink_bash_cancel(handle);
+  }
+  [_bridge cancelActiveCommand];
+  if (sema) {
+    dispatch_semaphore_signal(sema);
   }
 }
 
@@ -546,25 +707,44 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
 #pragma mark - TermDeviceReadlineListener
 
 - (void)lineSubmitted:(NSString *)line {
-  // Interactive input is read with -[TermDevice readline:secure:], which
-  // delivers submitted lines through TermDevice's own semaphore. Kept for
-  // protocol conformance so handleControl: is routed here while bash runs.
+  NSString *submitted = [line copy] ?: @"";
+  dispatch_semaphore_t sema = nil;
+  @synchronized(self) {
+    if (_waitingForLine && _lineSema) {
+      _pendingLine = submitted;
+      _lineWasSubmitted = YES;
+      sema = _lineSema;
+    }
+  }
+  if (sema) {
+    dispatch_semaphore_signal(sema);
+  }
 }
 
 - (void)handleControl:(NSString *)control {
   if ([control isEqualToString:@"\x03"]) {
     BOOL executing = NO;
+    blink_bash *handle = NULL;
     @synchronized(self) {
       executing = _executing;
-      if (executing && _handle) {
-        blink_bash_cancel(_handle);
-      }
+      handle = _handle;
     }
-    if (!executing) {
-      @synchronized(self) {
-        _promptInterrupted = YES;
+    if (executing) {
+      if (handle) {
+        blink_bash_cancel(handle);
       }
-      [self.device closeReadline];
+      [_bridge cancelActiveCommand];
+    } else {
+      dispatch_semaphore_t sema = nil;
+      @synchronized(self) {
+        if (_waitingForLine) {
+          _promptInterrupted = YES;
+          sema = _lineSema;
+        }
+      }
+      if (sema) {
+        dispatch_semaphore_signal(sema);
+      }
     }
     return;
   }
@@ -574,10 +754,16 @@ static void BashOutputCallback(void *ctx, int stream, const char *bytes, size_t 
       executing = _executing;
     }
     if (!executing) {
+      dispatch_semaphore_t sema = nil;
       @synchronized(self) {
-        _promptEof = YES;
+        if (_waitingForLine) {
+          _promptEof = YES;
+          sema = _lineSema;
+        }
       }
-      [self.device closeReadline];
+      if (sema) {
+        dispatch_semaphore_signal(sema);
+      }
     }
     return;
   }
