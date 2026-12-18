@@ -85,15 +85,17 @@ jobs:
       # Fork-only: newer runner images no longer ship the iPad Air (5th
       # generation) simulator, and without pipefail the pipe to xcpretty masks
       # xcodebuild failures (the step passed without compiling anything).
-      # Skip two pre-existing upstream failures unrelated to the bash feature:
+      # Skip pre-existing upstream failures unrelated to the bash feature:
       # MoshBootstrapTests.testMoshBootstrap dials localhost:22 (no sshd on the
-      # runner), and SSHCommandTest.testOptionsParsing fails on Xcode 26's
+      # runner), testMoshDownloadBinaries downloads mosh binaries and times out
+      # on the runner, and SSHCommandTest.testOptionsParsing fails on Xcode 26's
       # Swift/Foundation setEnv parsing.
       run: |
         set -o pipefail
         xcodebuild -project Blink.xcodeproj -scheme BlinkTests -sdk iphonesimulator \
           -destination 'platform=iOS Simulator,name=iPad Air 11-inch (M2)' \
           -skip-testing:BlinkTests/MoshBootstrapTests/testMoshBootstrap \
+          -skip-testing:BlinkTests/MoshBootstrapTests/testMoshDownloadBinaries \
           -skip-testing:BlinkTests/SSHCommandTest/testOptionsParsing \
           test | xcpretty
 
