@@ -37,6 +37,7 @@ NSString *const BKUserConfigiCloudKeys = @"iCloudKeysSync";
 NSString *const BKUserConfigAutoLock = @"autoLock";
 NSString *const BKUserConfigShowSmartKeysWithXKeyBoard = @"ShowSmartKeysWithXKeyBoard";
 NSString *const BKUserConfigMuteSmartKeysPlaySound = @"BKUserConfigMuteSmartKeysPlaySound";
+NSString *const BKUserConfigAutoGeoTrack = @"autoGeoTrack";
 NSString *const BKUserConfigChangedNotification = @"BKUserConfigChangedNotification";
 
 

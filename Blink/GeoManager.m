@@ -31,6 +31,8 @@
 
 
 #import "GeoManager.h"
+#import "BKHosts.h"
+#import "BKUserConfigurationManager.h"
 #import <CoreLocation/CoreLocation.h>
 #import <ImageIO/ImageIO.h>
 #import <UIKit/UIKit.h>
@@ -117,6 +119,10 @@ NSDictionary *__locationToJson(CLLocation * location) {
   NSMutableArray<CLLocation *> *_recentLocations;
   NSNumber *_lockDistanceInMeters;
   CLLocation *_lockCenter;
+  NSInteger _autoSessionCount; // GeoAutomation: refcount of qualifying live sessions
+  BOOL _autoTrackingActive;    // GeoAutomation: automation owns the current tracking
+  BOOL _userTrackRequested;    // GeoAutomation: manual path owns tracking since last stop
+  BOOL _userLockActive;        // GeoAutomation: geo lock owns tracking until it trips
 }
 
 - (instancetype)init {
@@ -168,6 +174,7 @@ NSDictionary *__locationToJson(CLLocation * location) {
   [_locManager startUpdatingLocation];
   
   _traking = YES;
+  _userLockActive = YES;
 }
 
 - (void)_postLockNotifications {
@@ -259,7 +266,119 @@ NSDictionary *__locationToJson(CLLocation * location) {
   _lockCenter = nil;
   [_locManager stopUpdatingLocation];
   _traking = NO;
+  // GeoAutomation: a stop (manual, lock trip, or automation-owned) is the
+  // ownership boundary — lock and automation ownership end here.
+  _userLockActive = NO;
+  _autoTrackingActive = NO;
   [[NSNotificationCenter defaultCenter] postNotificationName:BLGeoTrackStateChangeNotification object:nil];
+}
+
+// GeoAutomation state machine (spec §1). All public entry points take
+// @synchronized(self) because mosh thread exits converge on stop events
+// alongside main-queue events.
+
+- (void)geoUserStart {
+  @synchronized (self) {
+    if (!_traking) {
+      [self start];
+    }
+    _userTrackRequested = YES;
+  }
+}
+
+- (void)geoUserStop {
+  @synchronized (self) {
+    // Manual stop wins immediately; the next qualifying session boundary
+    // re-arms automation (spec E5).
+    [self stop];
+    _userTrackRequested = NO;
+    _autoTrackingActive = NO;
+  }
+}
+
+- (void)geoAutoAcquire {
+  @synchronized (self) {
+    // Count even while the master switch is off so sessions crossing a
+    // toggle keep their release accounting balanced.
+    _autoSessionCount++;
+    if (![BKUserConfigurationManager userSettingsValueForKey:BKUserConfigAutoGeoTrack]) {
+      return;
+    }
+    if (_traking) {
+      return;
+    }
+    if (!_userLockActive) {
+      [self start];
+      _autoTrackingActive = YES;
+    }
+  }
+}
+
+- (void)geoAutoRelease {
+  @synchronized (self) {
+    _autoSessionCount = MAX(0, _autoSessionCount - 1);
+    if (_autoSessionCount == 0 &&
+        _autoTrackingActive &&
+        !_userTrackRequested &&
+        !_userLockActive) {
+      [self stop];
+      _autoTrackingActive = NO;
+    }
+  }
+}
+
+- (void)geoAutoFeatureToggledOff {
+  @synchronized (self) {
+    if (_autoTrackingActive && !_userTrackRequested) {
+      [self stop];
+    }
+    _autoTrackingActive = NO;
+    // The session count is deliberately NOT reset: sessions acquired before
+    // the toggle still need their release to balance (spec §1).
+  }
+}
+
+- (void)geoAutoReconcile {
+  @synchronized (self) {
+    if (_autoSessionCount == 0 &&
+        _autoTrackingActive &&
+        !_userTrackRequested &&
+        !_userLockActive) {
+      [self stop];
+      _autoTrackingActive = NO;
+    }
+  }
+}
+
+// Policy (spec §2): the master switch gates everything; a resolved host may
+// force Off. Unknown aliases and nil follow the master switch.
+
++ (BOOL)geoAutoPolicyForHostAlias:(NSString *)alias {
+  if (![BKUserConfigurationManager userSettingsValueForKey:BKUserConfigAutoGeoTrack]) {
+    return NO;
+  }
+  if (alias == nil) {
+    return YES;
+  }
+  BKHosts *host = [BKHosts withHost:alias];
+  if (host == nil) {
+    return YES;
+  }
+  if (host.geoTrack == BKGeoTrackOff) {
+    return NO;
+  }
+  return YES;
+}
+
++ (BOOL)geoAutoPolicyForLongLivedCommand {
+  return [BKUserConfigurationManager userSettingsValueForKey:BKUserConfigAutoGeoTrack];
+}
+
+// TEST HOOK — state machine tests only; forces _autoSessionCount.
+- (void)_geoAutoTestSetSessionCount:(NSInteger)count {
+  @synchronized (self) {
+    _autoSessionCount = count;
+  }
 }
 
 @end

@@ -160,6 +160,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     if UIApplication.shared.isProtectedDataAvailable {
       _spCtrl.machine.resume()
     }
+
+    // Geo auto track (design geo auto-track §6 R1): backstop for a missed
+    // release — stop automation-owned tracking if nothing is counted.
+    GeoManager.shared().geoAutoReconcile()
   }
 
   func stateRestorationActivity(for scene: UIScene) -> NSUserActivity? {
@@ -241,6 +245,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       }
     }
     Zuse.logger(.machine, "Scene").info("suspend \(seen.count) active machine(s)")
+
+    // Geo auto track (design geo auto-track §6 R1): machines have parked;
+    // if that released every counted session, stop automation-owned tracking.
+    GeoManager.shared().geoAutoReconcile()
   }
 
   @objc static func resumeActiveMachines() {

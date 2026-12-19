@@ -1096,7 +1096,7 @@ extension SpaceController {
   
   @objc func toggleGeoTrack() {
     if GeoManager.shared().traking {
-      GeoManager.shared().stop()
+      GeoManager.shared().geoUserStop()
       return
     }
 
@@ -1118,7 +1118,7 @@ extension SpaceController {
       return
     }
     
-    GeoManager.shared().start()
+    GeoManager.shared().geoUserStart()
   }
   
   @objc func _geoTrackStateChanged() {
