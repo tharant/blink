@@ -38,6 +38,7 @@ extern NSString *const BKUserConfigAutoLock;
 extern NSString *const BKUserConfigShowSmartKeysWithXKeyBoard;
 extern NSString *const BKUserConfigMuteSmartKeysPlaySound;
 extern NSString *const BKUserConfigAutoGeoTrack;
+extern NSString *const BKUserConfigLocalShellBash;
 extern NSString *const BKUserConfigChangedNotification;
 
 @interface BKUserConfigurationManager : NSObject

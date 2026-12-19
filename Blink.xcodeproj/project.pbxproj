@@ -475,6 +475,10 @@
 		D2F330DA20A7127B0074ADD7 /* open.m in Sources */ = {isa = PBXBuildFile; fileRef = D2F330D920A7127B0074ADD7 /* open.m */; };
 		D2FBEC0B27CF505D00FD974A /* browse.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2FBEC0727CF505D00FD974A /* browse.swift */; };
 		D2FCB4DD2339F9DB00A88108 /* UIScrollView+Paging.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2FCB4DC2339F9DB00A88108 /* UIScrollView+Paging.swift */; };
+		B5A500012F00000100000011 /* BashHostBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = B5A500012F00000100000002 /* BashHostBridge.m */; };
+		B5A500012F00000100000012 /* BashSessionController.m in Sources */ = {isa = PBXBuildFile; fileRef = B5A500012F00000100000004 /* BashSessionController.m */; };
+		B5A500012F00000100000013 /* BashCommand.m in Sources */ = {isa = PBXBuildFile; fileRef = B5A500012F00000100000005 /* BashCommand.m */; };
+		B5A500012F00000100000014 /* blink-bashkit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = B5A500012F00000100000006 /* blink-bashkit.xcframework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1225,6 +1229,12 @@
 		D2FBEC0727CF505D00FD974A /* browse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = browse.swift; sourceTree = "<group>"; };
 		D2FCB4DC2339F9DB00A88108 /* UIScrollView+Paging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UIScrollView+Paging.swift"; sourceTree = "<group>"; };
 		EA0BA18B1C0CC57B00719C1A /* Blink.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Blink.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B5A500012F00000100000001 /* BashHostBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BashHostBridge.h; sourceTree = "<group>"; };
+		B5A500012F00000100000002 /* BashHostBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = BashHostBridge.m; sourceTree = "<group>"; };
+		B5A500012F00000100000003 /* BashSessionController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BashSessionController.h; sourceTree = "<group>"; };
+		B5A500012F00000100000004 /* BashSessionController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = BashSessionController.m; sourceTree = "<group>"; };
+		B5A500012F00000100000005 /* BashCommand.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = BashCommand.m; sourceTree = "<group>"; };
+		B5A500012F00000100000006 /* blink-bashkit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = blink-bashkit.xcframework; path = BashShell/build/blink-bashkit.xcframework; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -1452,6 +1462,7 @@
 				D2A9B2F7272E6F26009FCBDE /* BlinkCode.framework in Frameworks */,
 				D2334EF225C1C28F00385378 /* files.xcframework in Frameworks */,
 				BD792A4F2A3BDAAA009EE35F /* ZIPFoundation in Frameworks */,
+				B5A500012F00000100000014 /* blink-bashkit.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1542,6 +1553,7 @@
 				BDE84C762BB33AB800457391 /* xxd.xcframework */,
 				BDE84C502BB233F100457391 /* bc_ios.xcframework */,
 				D2771510287F0EA200D31F4E /* libbuild_cli.a */,
+				B5A500012F00000100000006 /* blink-bashkit.xcframework */,
 				BDB72CB127A9C08500DCC446 /* StoreKit.framework */,
 				D248EC542689EAD7009FD817 /* SSHConfig */,
 				D2334ECF25C1C04700385378 /* awk.xcframework */,
@@ -2436,6 +2448,7 @@
 				BD23B6DF2CB058550041C38D /* ios_patches.h */,
 				07E4C5201C935E28000C571A /* Media.xcassets */,
 				07F670621D05EEE200C0A53C /* Sessions */,
+				B5A500012F00000100000007 /* BashShell */,
 				0716B5231CFFAB9300268B5B /* Blink */,
 				BDEC856B2E8397520096BF4C /* Common */,
 				EA0BA18C1C0CC57B00719C1A /* Products */,
@@ -2466,6 +2479,18 @@
 				BD9513EA2B4F5A7A00A7BEBE /* BlinkFileProviderTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		B5A500012F00000100000007 /* BashShell */ = {
+			isa = PBXGroup;
+			children = (
+				B5A500012F00000100000001 /* BashHostBridge.h */,
+				B5A500012F00000100000002 /* BashHostBridge.m */,
+				B5A500012F00000100000003 /* BashSessionController.h */,
+				B5A500012F00000100000004 /* BashSessionController.m */,
+				B5A500012F00000100000005 /* BashCommand.m */,
+			);
+			path = BashShell;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -3670,6 +3695,9 @@
 				D241CBE6230562E9003D64A5 /* KBSizes.swift in Sources */,
 				D241CBD023040734003D64A5 /* KBKeyViewFlexible.swift in Sources */,
 				D22278002A26204900D4C708 /* Accumulators.swift in Sources */,
+				B5A500012F00000100000011 /* BashHostBridge.m in Sources */,
+				B5A500012F00000100000012 /* BashSessionController.m in Sources */,
+				B5A500012F00000100000013 /* BashCommand.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -5314,6 +5342,10 @@
 					"DEBUG=1",
 					"$(inherited)",
 				);
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/BashShell/include",
+				);
 				INFOPLIST_FILE = Blink/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Blink Shell";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
@@ -5363,6 +5395,10 @@
 				DEVELOPMENT_TEAM = A2H2CL32AG;
 				ENABLE_BITCODE = NO;
 				GCC_PREPROCESSOR_DEFINITIONS = "";
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/BashShell/include",
+				);
 				INFOPLIST_FILE = Blink/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Blink Shell";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";

@@ -128,6 +128,13 @@
 		<string></string>
 		<string>no</string>
 	</array>
+	<key>bash</key>
+	<array>
+		<string>MAIN</string>
+		<string>blink_bash_main</string>
+		<string></string>
+		<string>no</string>
+	</array>
 	<key>bench</key>
 	<array>
 		<string>MAIN</string>

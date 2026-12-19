@@ -58,3 +58,5 @@ Resources/Fonts/Pragmata*
 .swiftpm
 
 Blink.xcodeproj/project.xcworkspace/xcshareddata
+BashShell/blink-bashkit/target/
+BashShell/build/

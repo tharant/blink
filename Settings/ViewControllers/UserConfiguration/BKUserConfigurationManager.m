@@ -38,6 +38,7 @@ NSString *const BKUserConfigAutoLock = @"autoLock";
 NSString *const BKUserConfigShowSmartKeysWithXKeyBoard = @"ShowSmartKeysWithXKeyBoard";
 NSString *const BKUserConfigMuteSmartKeysPlaySound = @"BKUserConfigMuteSmartKeysPlaySound";
 NSString *const BKUserConfigAutoGeoTrack = @"autoGeoTrack";
+NSString *const BKUserConfigLocalShellBash = @"localShellBash";
 NSString *const BKUserConfigChangedNotification = @"BKUserConfigChangedNotification";
 
 

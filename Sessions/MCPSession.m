@@ -41,6 +41,7 @@
 #import "BKUserConfigurationManager.h"
 #import "BlinkPaths.h"
 #import "GeoManager.h"
+#import "BashSessionController.h"
 
 // Design geo auto-track §5: the code-side long-lived non-host command list
 // (exact; nslookup excluded). Master switch alone governs them — they have no
@@ -64,6 +65,8 @@ static NSArray<NSString *> *const _geoAutoLongLivedCommands =
   dispatch_queue_t _sshQueue;
   TermStream *_cmdStream;
   NSString *_currentCmdLine;
+  BashSessionController *_bashController;
+  dispatch_queue_t _bashQueue;
   // NOTE After kill, commands already queued on _cmdQueue still run before the device closes.
   // Flag termination here if they ever need to be skipped.
   // BOOL _terminated;
@@ -134,7 +137,41 @@ static NSArray<NSString *> *const _geoAutoLongLivedCommands =
       }
     #else
     if (_device) {
-      [_device prompt:@"blink> " secure:NO shell:YES];
+      if ([BKUserConfigurationManager userSettingsValueForKey:BKUserConfigLocalShellBash]) {
+        BashSessionController *controller = [[BashSessionController alloc] initWithDevice:_device];
+        dispatch_queue_t bashQueue = dispatch_queue_create("mcp.bash.queue", DISPATCH_QUEUE_SERIAL);
+        @synchronized(self) {
+          _bashController = controller;
+          _bashQueue = bashQueue;
+        }
+        controller.onExit = ^{
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [self.delegate sessionFinished];
+          });
+        };
+        dispatch_async(bashQueue, ^{
+          [self setActiveSession];
+          if (self->_stream) {
+            ios_setStreams(self->_stream.in, self->_stream.out, self->_stream.out);
+          }
+          NSString *homePath = [BlinkPaths homePath];
+          if (homePath) {
+            ios_setDirectoryURL([NSURL fileURLWithPath:homePath]);
+          }
+          [controller runInteractive];
+          controller.onExit = nil;
+          @synchronized(self) {
+            if (self->_bashController == controller) {
+              self->_bashController = nil;
+            }
+          }
+          if (controller.startupFailed && self->_device) {
+            [self->_device prompt:@"blink> " secure:NO shell:YES];
+          }
+        });
+      } else {
+        [_device prompt:@"blink> " secure:NO shell:YES];
+      }
     }
     #endif
   });
@@ -313,6 +350,20 @@ static NSArray<NSString *> *const _geoAutoLongLivedCommands =
 // TODO It would be nice if this could be re-used (interrupt children, interrupt yourself).
 - (void)kill
 {
+  BashSessionController *bashController = nil;
+  BOOL hasBashQueue = NO;
+  @synchronized(self) {
+    bashController = _bashController;
+    hasBashQueue = (_bashQueue != nil);
+  }
+  if (!bashController && _device) {
+    id listener = _device.readlineListener;
+    if ([listener isKindOfClass:[BashSessionController class]]) {
+      bashController = (BashSessionController *)listener;
+    }
+  }
+  [bashController terminate];
+
   if (_sshClients.count > 0) {
     dispatch_sync(_sshQueue, ^{
       for (id client in _sshClients) {
@@ -321,7 +372,7 @@ static NSArray<NSString *> *const _geoAutoLongLivedCommands =
     });
   } else if (_childSession) {
     [_childSession kill];
-  } else if (_cmdStream) {
+  } else if (_cmdStream && !bashController) {
     [self setActiveSession];
     ios_kill();
   }
@@ -330,8 +381,9 @@ static NSArray<NSString *> *const _geoAutoLongLivedCommands =
   // commands blocked on input.
   [_device hangup];
 
-  // _cmdQueue is serial, so the device closes once the running command is done.
-  dispatch_async(_cmdQueue, ^{
+  // Close the device only after the running command or bash controller finishes.
+  dispatch_queue_t closeQueue = (bashController && hasBashQueue) ? _bashQueue : _cmdQueue;
+  dispatch_async(closeQueue, ^{
     ios_closeSession(self->_sessionUUID.UTF8String);
     [self->_device close];
     self->_device = NULL;
